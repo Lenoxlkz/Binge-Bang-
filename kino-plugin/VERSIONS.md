@@ -1,0 +1,45 @@
+# Control de Versiones y Compatibilidad — BingeBang Kino
+
+Este documento resume la estrategia de versionado semántico (`MAJOR.MINOR.PATCH`), la compatibilidad de `apiVersion` y los comandos repetibles de verificación antes de publicar una actualización.
+
+## 1. Compatibilidad de `apiVersion`
+
+| Bloque | `apiVersion` | Versión mínima de Kino | Qué habilita | Comportamiento en versiones anteriores |
+| :--- | :---: | :--- | :--- | :--- |
+| Base del manifiesto | `9` | **Kino 0.9.55+** | `home`, `search`, `browse`, `episodes`, `resolve`, `download`, `scopedSearch`, `categories`, `section`, `fetchHosts: "any"`, `streamHosts: "any"`, textos ES/EN | N/A (versión base mínima requerida) |
+| Pantalla interactiva | `enhancements["14"]` | **Kino 0.9.74+** | `screen()` y `screenEvent()`, `AppBar` fusionado, `NavigationBar`, filtros por plataforma/género, ruta `detail` | Se instala como plugin estándar de catálogo sin bloque de pantalla |
+| Navegador visual y Social | `enhancements["20"]` | **Kino 0.9.81+** (share cards **0.9.84+**) | `kino.visualBrowser.open` (`verifyAccess`), `consumes.social` (`wall.share`), `openFrom.routes: ["detail"]` | La verificación usa la cookie manual en Ajustes; las funciones de pantalla anteriores siguen operativas |
+
+## 2. Reglas para incrementar la versión (`kino-plugin.json`)
+
+1. **`PATCH` (`1.0.x`)**: Correcciones de selectores/endpoints de BingeBang, ajustes de subtítulos, cambios de estilo o corrección de textos sin romper contratos de `ref` o rutas.
+2. **`MINOR` (`1.x.0`)**: Nuevas filas de catálogo, nuevos filtros o mejoras retrocompatibles en la pantalla o nuevos servidores de respaldo.
+3. **`MAJOR` (`x.0.0`)**: Cambios incompatibles en formatos de `ref`, eliminación de ajustes guardados o subida del `apiVersion` base.
+4. Siempre actualizar `kino-plugin.json`, `CHANGELOG.md` y reconstruir `plugin.js` (`npm run build`) en la misma entrega.
+
+## 3. Lista de verificación antes de publicar cualquier cambio
+
+```bash
+# 1. Recompilar y comprobar determinismo del bundle
+npm run build
+npm run check:built
+
+# 2. Validar contrato, permisos, QuickJS y cobertura bilingüe (sin errores ✓ y revisar !)
+node sdk/validate.mjs .
+
+# 3. Pruebas automatizadas offline (sin red) + replay de fixtures
+npm test
+
+# 4. Verificación en vivo de catálogo y pantallas (celular y TV)
+node sdk/run.mjs . home
+node sdk/run.mjs . search "inception"
+node sdk/run.mjs . screen
+node sdk/run.mjs --device tv . screen
+node sdk/run.mjs --lang en . screen
+```
+
+## 4. Registro de versiones publicadas
+
+| Versión | Fecha | Estado | Notas clave |
+| :--- | :--- | :--- | :--- |
+| `1.0.0` | 2026-12-15 | Inicial | Catálogo completo BingeBang, filtros por plataforma/género, episodios, subtítulos ES, pantalla unificada Móvil/TV, verificación visual y borrador Kino Social |

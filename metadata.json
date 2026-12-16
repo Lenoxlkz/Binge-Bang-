@@ -1,0 +1,6 @@
+{
+  "name": "BingeBang Kino",
+  "description": "Plugin de Kino para películas y series de BingeBang en Móvil y Android TV, con filtros por plataforma, calendario de estrenos, subtítulos en español y respaldo BingeAPI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
