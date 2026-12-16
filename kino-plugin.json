@@ -1,0 +1,164 @@
+{
+  "id": "bingebang-kino",
+  "name": "BingeBang",
+  "version": "1.0.0",
+  "apiVersion": 9,
+  "entry": "plugin.js",
+  "icon": "icon.png",
+  "description": "Catálogo de películas y series de BingeBang con filtros por plataforma y calidad 4K, calendario de estrenos, subtítulos en español y reproducción directa o vía BingeAPI.",
+  "author": "Comunidad Kino",
+  "hosts": [
+    "bingebang.sx",
+    "bingeapi.st",
+    "rest.opensubtitles.org"
+  ],
+  "fetchHosts": "any",
+  "streamHosts": "any",
+  "browser": true,
+  "capabilities": [
+    "search",
+    "home",
+    "browse",
+    "episodes",
+    "resolve",
+    "download",
+    "scopedSearch"
+  ],
+  "categories": [
+    "movies",
+    "series",
+    "utilities"
+  ],
+  "section": {
+    "label": "BingeBang",
+    "labelEn": "BingeBang"
+  },
+  "theme": {
+    "accent": "#B784F7",
+    "onAccent": "#0A0612",
+    "background": "#0A0612",
+    "surface": "#140E22",
+    "highlight": "#F4EEFF"
+  },
+  "color": "#9333EA",
+  "settings": [
+    {
+      "key": "cuenta",
+      "label": "Acceso y verificación",
+      "labelEn": "Access and verification",
+      "type": "section",
+      "hint": "Si usas VPN o proxy, BingeBang puede pedir una verificación rápida. Usa la ventana visual o pega tu cookie bb_session aquí.",
+      "hintEn": "If you use a VPN or proxy, BingeBang may ask for a quick check. Use the visual browser or paste your bb_session cookie here."
+    },
+    {
+      "key": "verifyAccess",
+      "label": "Verificar acceso en BingeBang",
+      "labelEn": "Verify BingeBang access",
+      "type": "action"
+    },
+    {
+      "key": "bbSession",
+      "label": "Cookie bb_session (opcional)",
+      "labelEn": "bb_session cookie (optional)",
+      "type": "password",
+      "hint": "Solo si usas VPN y no puedes abrir la ventana visual",
+      "hintEn": "Only needed on VPN when visual verification is unavailable"
+    },
+    {
+      "key": "clearSession",
+      "label": "Borrar sesión guardada",
+      "labelEn": "Clear saved session",
+      "type": "action",
+      "confirm": "¿Borrar la sesión guardada de BingeBang?",
+      "confirmEn": "Clear the saved BingeBang session?"
+    },
+    {
+      "key": "sessionStatus",
+      "label": "Estado de sesión",
+      "labelEn": "Session status",
+      "type": "status"
+    },
+    {
+      "key": "reproduccion",
+      "label": "Reproducción y catálogo",
+      "labelEn": "Playback and catalog",
+      "type": "section",
+      "hint": "Elige tu servidor preferido, si deseas priorizar títulos en 4K y la búsqueda automática de subtítulos en español.",
+      "hintEn": "Choose your preferred server, 4K prioritization, and automatic Spanish subtitles."
+    },
+    {
+      "key": "preferredServer",
+      "label": "Servidor preferido",
+      "labelEn": "Preferred server",
+      "type": "select",
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "Automático (recomendado)", "labelEn": "Auto (recommended)" },
+        { "value": "Yildun", "label": "Yildun (hasta 4K)", "labelEn": "Yildun (up to 4K)" },
+        { "value": "Sirius", "label": "Sirius (hasta 4K)", "labelEn": "Sirius (up to 4K)" },
+        { "value": "Nashira", "label": "Nashira (hasta 4K)", "labelEn": "Nashira (up to 4K)" },
+        { "value": "Wezen", "label": "Wezen (hasta 4K)", "labelEn": "Wezen (up to 4K)" },
+        { "value": "Regulus", "label": "Regulus (hasta 4K)", "labelEn": "Regulus (up to 4K)" },
+        { "value": "Tarazed", "label": "Tarazed (hasta 4K)", "labelEn": "Tarazed (up to 4K)" },
+        { "value": "Markab", "label": "Markab (HD)", "labelEn": "Markab (HD)" },
+        { "value": "Vega", "label": "Vega (HD)", "labelEn": "Vega (HD)" },
+        { "value": "bingeapi", "label": "BingeAPI (respaldo)", "labelEn": "BingeAPI (backup)" }
+      ]
+    },
+    {
+      "key": "prefer4k",
+      "label": "Priorizar estrenos 4K en inicio",
+      "labelEn": "Prioritize 4K releases on Home",
+      "type": "toggle",
+      "default": false
+    },
+    {
+      "key": "includeSubtitles",
+      "label": "Subtítulos automáticos en español",
+      "labelEn": "Automatic Spanish subtitles",
+      "type": "toggle",
+      "default": true
+    }
+  ],
+  "enhancements": {
+    "14": {
+      "capabilities": [
+        "screen"
+      ],
+      "screen": {
+        "label": "BingeBang",
+        "labelEn": "BingeBang",
+        "icon": "movie",
+        "menuOpens": "both",
+        "opensFrom": [
+          "menu",
+          "settings"
+        ],
+        "settingsButton": {
+          "label": "Abrir explorador BingeBang",
+          "labelEn": "Open BingeBang explorer"
+        }
+      }
+    },
+    "20": {
+      "visualBrowser": true,
+      "consumes": {
+        "social": {
+          "repo": "kinotvapp/kino-social",
+          "door": "wall",
+          "calls": [
+            "share"
+          ]
+        }
+      },
+      "openFrom": {
+        "routes": [
+          "detail"
+        ]
+      }
+    }
+  },
+  "recommends": [
+    "kinotvapp/kino-social"
+  ]
+}

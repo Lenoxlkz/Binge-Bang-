@@ -25,5 +25,5 @@
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
-  "exclude": ["node_modules", "vite.config.ts", "src", "kino-plugin"]
+  "exclude": ["node_modules", "vite.config.ts", "src", "kino-plugin", "plugin.js", "kino.d.ts"]
 }

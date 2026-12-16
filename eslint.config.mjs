@@ -12,6 +12,8 @@ export default defineConfig([
     "scripts/**",
     "src/**",
     "vite.config.ts",
+    "plugin.js",
+    "kino.d.ts",
   ]),
   {
     extends: [...next],
