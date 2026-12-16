@@ -175,15 +175,92 @@ export function mapToKinoItem(raw, fallbackKind) {
   return item;
 }
 
-export function detectTurnstileGate(html) {
+export function mapCalendarEpisodeToItem(ep, dayDate = "") {
+  if (!ep || typeof ep !== "object") return null;
+  const show = ep?.show && typeof ep.show === "object" ? ep.show : {};
+  const seasonNum = Number(ep?.season_number ?? ep?.season ?? show?.season) || 0;
+  const episodeNum = Number(ep?.episode_number ?? ep?.episode ?? show?.episode) || 0;
+  const rawPoster =
+    show?.poster_path ||
+    ep?.poster_path ||
+    show?.show_poster ||
+    ep?.show_poster ||
+    ep?.show_backdrop ||
+    show?.backdrop_path ||
+    ep?.still_path ||
+    show?.still_path ||
+    "";
+  const rawBackdrop =
+    show?.backdrop_path ||
+    ep?.show_backdrop ||
+    ep?.backdrop_path ||
+    ep?.still_path ||
+    show?.still_path ||
+    rawPoster;
+
+  const item = mapToKinoItem(
+    {
+      ...show,
+      id: show?.id || ep?.tv_id || ep?.show_id || ep?.id,
+      name: show?.name || show?.title || ep?.show_name || ep?.name,
+      poster_path: rawPoster || undefined,
+      backdrop_path: rawBackdrop || undefined,
+      media_type: "tv",
+      play_url: show?.play_url || ep?.play_url || show?.show_url || ep?.show_url,
+      overview: show?.overview || ep?.overview,
+      first_air_date: show?.first_air_date || ep?.air_date,
+    },
+    "series"
+  );
+  if (!item) return null;
+
+  if (seasonNum > 0 && episodeNum > 0) {
+    item.badges = [`T${seasonNum}·E${episodeNum}`];
+    item.calSeason = seasonNum;
+    item.calEpisode = episodeNum;
+  } else if (dayDate) {
+    item.badges = [String(dayDate)];
+  }
+  return item;
+}
+
+export function detectTurnstileGate(html, status = 200, headers = {}) {
+  const cfMitigated = String(headers?.["cf-mitigated"] || headers?.["Cf-Mitigated"] || "").toLowerCase();
+  if (cfMitigated === "challenge") return true;
+  if (status === 403 || status === 503) {
+    if (!html || typeof html !== "string") return true;
+    const low = html.toLowerCase();
+    if (
+      low.includes("cloudflare") ||
+      low.includes("cf-chl") ||
+      low.includes("cf_chl") ||
+      low.includes("turnstile") ||
+      low.includes("just a moment") ||
+      low.includes("attention required") ||
+      low.includes("quick check") ||
+      low.includes("enable javascript") ||
+      low.includes("access denied")
+    ) {
+      return true;
+    }
+    return true;
+  }
   if (!html || typeof html !== "string") return false;
   return (
     html.includes("challenges.cloudflare.com/turnstile") ||
     html.includes("Quick check before you watch") ||
     html.includes("/api/player/gate") ||
     html.includes("cdn-cgi/challenge-platform") ||
-    html.includes("Just a moment...")
+    html.includes("Just a moment...") ||
+    html.includes("cf_chl_opt") ||
+    html.includes("cf-turnstile") ||
+    html.includes("Checking if the site connection is secure")
   );
+}
+
+export function isPlayResponseBlocked(res, html) {
+  if (!res) return false;
+  return detectTurnstileGate(html, res.status, res.headers);
 }
 
 export function extractTicketFromHtml(html) {

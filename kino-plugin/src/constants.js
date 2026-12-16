@@ -11,6 +11,8 @@ export const DEFAULT_UA =
 
 export const STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 export const STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
+export const STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
+export const VISUAL_COOKIE_NAMES = ["cf_clearance", "bb_session", "__cf_bm"];
 
 export const GENRES = [
   { id: 28, es: "Acción", en: "Action", kino: "accion" },

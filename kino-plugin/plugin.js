@@ -10,6 +10,8 @@ var TMDB_IMG_BASE = "https://image.tmdb.org/t/p";
 var DEFAULT_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 var STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 var STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
+var STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
+var VISUAL_COOKIE_NAMES = ["cf_clearance", "bb_session", "__cf_bm"];
 var GENRES = [
   { id: 28, es: "Acción", en: "Action", kino: "accion" },
   { id: 12, es: "Aventura", en: "Adventure", kino: "accion" },
@@ -233,9 +235,54 @@ function mapToKinoItem(raw, fallbackKind) {
   if (tmdbId) item.ids = { tmdb: tmdbId };
   return item;
 }
-function detectTurnstileGate(html) {
+function mapCalendarEpisodeToItem(ep, dayDate = "") {
+  if (!ep || typeof ep !== "object") return null;
+  const show = ep?.show && typeof ep.show === "object" ? ep.show : {};
+  const seasonNum = Number(ep?.season_number ?? ep?.season ?? show?.season) || 0;
+  const episodeNum = Number(ep?.episode_number ?? ep?.episode ?? show?.episode) || 0;
+  const rawPoster = show?.poster_path || ep?.poster_path || show?.show_poster || ep?.show_poster || ep?.show_backdrop || show?.backdrop_path || ep?.still_path || show?.still_path || "";
+  const rawBackdrop = show?.backdrop_path || ep?.show_backdrop || ep?.backdrop_path || ep?.still_path || show?.still_path || rawPoster;
+  const item = mapToKinoItem(
+    {
+      ...show,
+      id: show?.id || ep?.tv_id || ep?.show_id || ep?.id,
+      name: show?.name || show?.title || ep?.show_name || ep?.name,
+      poster_path: rawPoster || void 0,
+      backdrop_path: rawBackdrop || void 0,
+      media_type: "tv",
+      play_url: show?.play_url || ep?.play_url || show?.show_url || ep?.show_url,
+      overview: show?.overview || ep?.overview,
+      first_air_date: show?.first_air_date || ep?.air_date
+    },
+    "series"
+  );
+  if (!item) return null;
+  if (seasonNum > 0 && episodeNum > 0) {
+    item.badges = [`T${seasonNum}·E${episodeNum}`];
+    item.calSeason = seasonNum;
+    item.calEpisode = episodeNum;
+  } else if (dayDate) {
+    item.badges = [String(dayDate)];
+  }
+  return item;
+}
+function detectTurnstileGate(html, status = 200, headers = {}) {
+  const cfMitigated = String(headers?.["cf-mitigated"] || headers?.["Cf-Mitigated"] || "").toLowerCase();
+  if (cfMitigated === "challenge") return true;
+  if (status === 403 || status === 503) {
+    if (!html || typeof html !== "string") return true;
+    const low = html.toLowerCase();
+    if (low.includes("cloudflare") || low.includes("cf-chl") || low.includes("cf_chl") || low.includes("turnstile") || low.includes("just a moment") || low.includes("attention required") || low.includes("quick check") || low.includes("enable javascript") || low.includes("access denied")) {
+      return true;
+    }
+    return true;
+  }
   if (!html || typeof html !== "string") return false;
-  return html.includes("challenges.cloudflare.com/turnstile") || html.includes("Quick check before you watch") || html.includes("/api/player/gate") || html.includes("cdn-cgi/challenge-platform") || html.includes("Just a moment...");
+  return html.includes("challenges.cloudflare.com/turnstile") || html.includes("Quick check before you watch") || html.includes("/api/player/gate") || html.includes("cdn-cgi/challenge-platform") || html.includes("Just a moment...") || html.includes("cf_chl_opt") || html.includes("cf-turnstile") || html.includes("Checking if the site connection is secure");
+}
+function isPlayResponseBlocked(res, html) {
+  if (!res) return false;
+  return detectTurnstileGate(html, res.status, res.headers);
 }
 function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
@@ -304,30 +351,111 @@ function extractIframeUrlFromText(text) {
 }
 
 // src/client.js
+var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 function acceptLanguageHeader() {
   const lang = typeof kino !== "undefined" && kino.lang ? String(kino.lang) : "es-CO";
   return lang.toLowerCase().startsWith("en") ? "en-US,en;q=0.9,es;q=0.7" : "es-CO,es-419;q=0.9,es;q=0.8,en;q=0.6";
 }
-function getStoredSessionCookie() {
-  try {
-    const fromSetting = typeof kino.config?.get === "function" ? kino.config.get("bbSession") : "";
-    const cleanSetting = String(fromSetting || "").trim();
-    if (cleanSetting) {
-      return cleanSetting.includes("=") ? cleanSetting : `bb_session=${cleanSetting}`;
+function parseCookiePairs(input, jar) {
+  if (!input) return;
+  if (typeof input === "object" && !Array.isArray(input)) {
+    for (const [k, v] of Object.entries(input)) {
+      const name = String(k || "").trim();
+      const val = String(v || "").trim();
+      if (name && val) jar.set(name, val);
     }
-    const fromStorage = kino.storage.get(STORAGE_SESSION_COOKIE_KEY);
-    const cleanStorage = String(fromStorage || "").trim();
-    if (cleanStorage) {
-      return cleanStorage.includes("=") ? cleanStorage : `bb_session=${cleanStorage}`;
+    return;
+  }
+  const raw = String(input).trim();
+  if (!raw) return;
+  if (!raw.includes("=")) {
+    jar.set("bb_session", raw);
+    return;
+  }
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (name && val) jar.set(name, val);
+  }
+}
+function mergeCookieHeaders(...sources) {
+  const jar = /* @__PURE__ */ new Map();
+  for (const src of sources) {
+    parseCookiePairs(src, jar);
+  }
+  const parts = [];
+  for (const [k, v] of jar.entries()) {
+    parts.push(`${k}=${v}`);
+  }
+  return parts.join("; ");
+}
+function getStoredSessionCookie() {
+  let fromSetting = "";
+  let fromStorage = "";
+  try {
+    fromSetting = typeof kino.config?.get === "function" ? String(kino.config.get("bbSession") || "").trim() : "";
+  } catch {
+    fromSetting = "";
+  }
+  try {
+    fromStorage = String(kino.storage.get(STORAGE_SESSION_COOKIE_KEY) || "").trim();
+  } catch {
+    fromStorage = "";
+  }
+  return mergeCookieHeaders(fromStorage, fromSetting);
+}
+function getStoredSessionUserAgent() {
+  try {
+    const ua = kino.storage?.get(STORAGE_SESSION_UA_KEY);
+    if (typeof ua === "string" && ua.trim().length > 10) {
+      return ua.trim();
     }
   } catch {
   }
   return "";
 }
+function getEffectiveUserAgent() {
+  return getStoredSessionUserAgent() || DEFAULT_UA;
+}
+function saveVisualBrowserSession(vbRes) {
+  if (!vbRes || vbRes.status !== "done") return { saved: false, names: [] };
+  const cookiesObj = vbRes.cookies && typeof vbRes.cookies === "object" ? vbRes.cookies : {};
+  const savedNames = Object.keys(cookiesObj).filter((k) => typeof cookiesObj[k] === "string" && cookiesObj[k].trim());
+  let existingStorage = "";
+  try {
+    existingStorage = String(kino.storage.get(STORAGE_SESSION_COOKIE_KEY) || "").trim();
+  } catch {
+    existingStorage = "";
+  }
+  const merged = mergeCookieHeaders(existingStorage, cookiesObj);
+  if (merged) {
+    try {
+      kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
+    } catch {
+    }
+  }
+  if (typeof vbRes.userAgent === "string" && vbRes.userAgent.trim()) {
+    try {
+      kino.storage.set(STORAGE_SESSION_UA_KEY, vbRes.userAgent.trim(), { ttlMs: SESSION_TTL_MS });
+    } catch {
+    }
+  }
+  return { saved: savedNames.length > 0 || Boolean(merged), names: savedNames };
+}
+function clearStoredSession() {
+  try {
+    kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
+    kino.storage.delete(STORAGE_SESSION_UA_KEY);
+    kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
+  } catch {
+  }
+}
 function buildHeaders(extra = {}) {
   const cookie = getStoredSessionCookie();
   const headers = {
-    "User-Agent": DEFAULT_UA,
+    "User-Agent": getEffectiveUserAgent(),
     "Accept-Language": acceptLanguageHeader(),
     ...extra
   };
@@ -416,7 +544,8 @@ async function ensurePlayerEnv(refererUrl) {
     if (typeof setCookie === "string") {
       const m = /bb_session=([^;\s]+)/i.exec(setCookie);
       if (m && m[1]) {
-        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, `bb_session=${m[1]}`, { ttlMs: 12 * 60 * 60 * 1e3 });
+        const merged = mergeCookieHeaders(getStoredSessionCookie(), `bb_session=${m[1]}`);
+        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
       }
     }
     return res.ok;
@@ -618,7 +747,7 @@ async function home() {
     {
       id: "popular_movies",
       title: pickText("Películas populares", "Popular Movies"),
-      ref: "list:movie_popular",
+      ref: "discover:movie:popularity.desc",
       genre: "peliculas",
       path: "/api/list/movie_popular?page=1",
       kind: "movie"
@@ -626,7 +755,7 @@ async function home() {
     {
       id: "popular_tv",
       title: pickText("Series populares", "Popular Series"),
-      ref: "list:tv_popular",
+      ref: "discover:tv:popularity.desc",
       genre: "series",
       path: "/api/list/tv_popular?page=1",
       kind: "series"
@@ -713,7 +842,8 @@ async function browse(ref, cursor) {
   const rawRef = String(ref || "list:trending_movie_week");
   const page = Math.max(1, Number(cursor) || 1);
   if (rawRef === "calendar") {
-    const data2 = await apiGetJson("/api/tv/calendar?tz=America/Bogota", {
+    const week = Math.max(0, page - 1);
+    const data2 = await apiGetJson(`/api/tv/calendar?week=${week}&tz=America/Bogota`, {
       referer: `${BASE_URL}/`
     });
     const days = Array.isArray(data2?.days) ? data2.days : [];
@@ -722,30 +852,23 @@ async function browse(ref, cursor) {
     for (const day of days) {
       const eps = Array.isArray(day?.episodes) ? day.episodes : [];
       for (const ep of eps) {
-        const show = ep?.show || ep;
-        const mapped = mapToKinoItem(
-          {
-            ...show,
-            id: show.id || ep.tv_id || ep.show_id,
-            name: show.name || show.title || ep.show_name,
-            poster_path: show.poster_path || ep.poster_path,
-            media_type: "tv",
-            play_url: show.play_url || ep.play_url
-          },
-          "series"
-        );
+        const mapped = mapCalendarEpisodeToItem(ep, day?.date || "");
         if (mapped && !seen.has(mapped.id)) {
           seen.add(mapped.id);
-          if (day?.date) mapped.badges = [String(day.date)];
           items2.push(mapped);
+          if (items2.length >= 100) break;
         }
       }
+      if (items2.length >= 100) break;
     }
-    return { items: items2 };
+    return {
+      items: items2,
+      next: data2?.has_more && week < 6 ? String(page + 1) : void 0
+    };
   }
   if (rawRef.startsWith("discover:")) {
     const parts = rawRef.split(":");
-    const kind = parts[1] === "tv" ? "tv" : "movie";
+    const kind = parts[1] === "tv" || parts[1] === "series" ? "tv" : "movie";
     const sort = parts[2] || "popularity.desc";
     const genre = parts[3] || "";
     const provider = parts[4] || "";
@@ -773,7 +896,7 @@ async function browse(ref, cursor) {
   });
   const items = mapListResults(data, fallbackKind);
   const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-  const hasMore = totalPages ? page < totalPages : items.length >= 18;
+  const hasMore = totalPages > 0 && page < totalPages;
   return {
     items,
     next: hasMore && page < 25 ? String(page + 1) : void 0
@@ -868,16 +991,17 @@ async function resolveLazyServerRef(decoded) {
     timeoutMs: 12e3
   });
   const html = pageRes.text();
-  if (detectTurnstileGate(html)) {
-    throw kino.error("unavailable", "turnstile_gate", {
+  if (isPlayResponseBlocked(pageRes, html)) {
+    throw kino.error("auth_required", "turnstile_gate", {
       userMessage: pickText(
-        "El servidor pidió verificación de acceso por red o VPN. Abre la pantalla del complemento y verifica tu sesión.",
-        "Access verification was requested due to network or VPN. Open the extension screen to verify your session."
+        "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
+        "Access verification requested. Start playback from BingeBang to verify this video."
       )
     });
   }
   const ticket = extractTicketFromHtml(html);
   await ensurePlayerEnv(referer);
+  const streamUa = getEffectiveUserAgent();
   const q = `src=${encodeURIComponent(decoded.src)}${decoded.f ? `&f=${encodeURIComponent(decoded.f)}` : ""}${decoded.fn ? `&fn=${encodeURIComponent(decoded.fn)}` : ""}`;
   const res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
     headers: buildHeaders({
@@ -895,7 +1019,7 @@ async function resolveLazyServerRef(decoded) {
     return {
       url: streamUrl,
       mime: inferMime(streamUrl),
-      headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+      headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
       label: decoded.label,
       expiresInSeconds: 7200
     };
@@ -1019,17 +1143,18 @@ async function resolve(ref) {
     throw kino.error("not_found", "play page 404");
   }
   const html = playRes.text();
-  if (detectTurnstileGate(html)) {
-    throw kino.error("unavailable", "turnstile_gate", {
+  if (isPlayResponseBlocked(playRes, html)) {
+    throw kino.error("auth_required", "turnstile_gate", {
       userMessage: pickText(
-        "El sitio pidió verificación de acceso (red o VPN). Abre la pantalla principal para verificar tu sesión.",
-        "Access check required (network or VPN). Open the main screen to verify your session."
+        "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
+        "Access verification required. Open this title inside BingeBang to verify this video."
       )
     });
   }
   const ticket = extractTicketFromHtml(html);
   const { f, fn, subId } = pickSourceQueryParams(html);
   await ensurePlayerEnv(playUrl);
+  const streamUa = getEffectiveUserAgent();
   const directHtmlUrl = extractPlayableUrlFromText(html);
   const alternatives = [];
   let primaryStream = null;
@@ -1060,7 +1185,7 @@ async function resolve(ref) {
               primaryStream = {
                 url: srv.direct,
                 mime: inferMime(srv.direct),
-                headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+                headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                 label: srv.label
               };
             } else if (srv.src) {
@@ -1080,7 +1205,7 @@ async function resolve(ref) {
                   primaryStream = {
                     url: resolvedUrl,
                     mime: inferMime(resolvedUrl),
-                    headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+                    headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                     label: srv.label
                   };
                   continue;
@@ -1126,7 +1251,7 @@ async function resolve(ref) {
     primaryStream = {
       url: directHtmlUrl,
       mime: inferMime(directHtmlUrl),
-      headers: { Referer: playUrl, "User-Agent": DEFAULT_UA },
+      headers: { Referer: playUrl, "User-Agent": streamUa },
       label: `${PLUGIN_NAME} Directo`
     };
   }
@@ -1145,7 +1270,7 @@ async function resolve(ref) {
     primaryStream = {
       url: cap.url,
       mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: playUrl, "User-Agent": DEFAULT_UA },
+      headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
       label: `${PLUGIN_NAME} Auto`
     };
   }
@@ -1235,16 +1360,43 @@ async function section() {
 }
 
 // src/settings.js
+async function openVisualVerificationWindow({ url, title } = {}) {
+  const canVisual = typeof kino.visualBrowser === "object" && kino.visualBrowser !== null && kino.visualBrowser.available === true;
+  if (!canVisual) {
+    throw kino.error("unavailable", "visual_browser_unavailable", {
+      userMessage: pickText(
+        "La ventana visual no está disponible en este dispositivo. Pega tu cookie en ajustes.",
+        "Visual browser is unavailable on this device. Paste your cookie in settings."
+      )
+    });
+  }
+  const targetUrl = typeof url === "string" && url.startsWith("https://") ? url : `${BASE_URL}/explore`;
+  const res = await kino.visualBrowser.open({
+    url: targetUrl,
+    title: String(title || "BingeBang").slice(0, 60),
+    collect: {
+      cookies: VISUAL_COOKIE_NAMES,
+      finalUrl: true
+    },
+    userAgent: "browser",
+    timeoutMs: 18e4
+  });
+  if (res?.status === "done") {
+    const { saved, names } = saveVisualBrowserSession(res);
+    return { ok: true, status: "done", saved, names, finalUrl: res.finalUrl || targetUrl };
+  }
+  return { ok: false, status: res?.status || "closed", saved: false, names: [] };
+}
 async function validateSettings(draft) {
   await Promise.resolve();
   const session = typeof draft?.bbSession === "string" ? draft.bbSession.trim() : "";
-  if (session.length > 2048) {
+  if (session.length > 500) {
     return {
       accepted: false,
       fieldErrors: {
         bbSession: pickText(
-          "La cookie es demasiado larga (máximo 2048 caracteres).",
-          "Cookie value is too long (max 2048 characters)."
+          "La cookie es demasiado larga (máximo 500 caracteres).",
+          "Cookie value is too long (max 500 characters)."
         )
       }
     };
@@ -1257,26 +1409,22 @@ async function settingsStatus() {
   if (cookie) {
     return {
       sessionStatus: pickText(
-        "Sesión verificada activa (cookie guardada).",
-        "Verified session active (cookie saved)."
+        "Sesión verificada activa (cookies guardadas).",
+        "Verified session active (cookies saved)."
       )
     };
   }
   return {
     sessionStatus: pickText(
-      "Sin sesión manual (acceso directo activo; solo se requiere si tu VPN pide verificación).",
-      "No manual session (direct mode active; only needed if your VPN triggers verification)."
+      "Sin sesión guardada (acceso directo activo; si pide verificación al reproducir, usa la ventana visual).",
+      "No saved session (direct mode active; if playback prompts for verification, use the visual window)."
     )
   };
 }
 async function action(key) {
   await Promise.resolve();
   if (key === "clearSession") {
-    try {
-      kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
-      kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
-    } catch {
-    }
+    clearStoredSession();
     return {
       message: pickText(
         "Se borró la sesión guardada.",
@@ -1287,38 +1435,24 @@ async function action(key) {
     };
   }
   if (key === "verifyAccess") {
-    const canVisual = typeof kino.visualBrowser === "object" && kino.visualBrowser !== null && kino.visualBrowser.available === true;
-    if (!canVisual) {
-      throw kino.error("unavailable", "visual_browser_unavailable", {
-        userMessage: pickText(
-          "La ventana visual no está disponible en este dispositivo. Pega tu cookie bb_session en ajustes.",
-          "Visual browser is unavailable on this device. Paste your bb_session cookie in settings."
-        )
-      });
-    }
-    const res = await kino.visualBrowser.open({
+    const outcome = await openVisualVerificationWindow({
       url: `${BASE_URL}/explore`,
-      title: "BingeBang",
-      doneWhen: { cookies: ["bb_session"] },
-      collect: {
-        cookies: ["bb_session"],
-        storeAs: { setting: "bbSession", format: "header" }
-      },
-      timeoutMs: 18e4
+      title: "BingeBang"
     });
-    if (res?.status === "done") {
-      if (res.cookies && typeof res.cookies.bb_session === "string") {
-        try {
-          kino.storage.set(STORAGE_SESSION_COOKIE_KEY, `bb_session=${res.cookies.bb_session}`, {
-            ttlMs: 24 * 60 * 60 * 1e3
-          });
-        } catch {
-        }
-      }
+    if (outcome.ok && outcome.saved) {
       return {
         message: pickText(
-          "Acceso verificado correctamente.",
-          "Access verified successfully."
+          `Acceso verificado y guardado (${outcome.names.join(", ") || "cookies"}).`,
+          `Access verified and saved (${outcome.names.join(", ") || "cookies"}).`
+        ),
+        refresh: true
+      };
+    }
+    if (outcome.ok && !outcome.saved) {
+      return {
+        message: pickText(
+          "Se tocó «Listo», pero el sitio aún no entregó cookies de verificación. Espera a que cargue la página antes de tocar «Listo».",
+          "You tapped Done before verification cookies were issued. Wait for the page to finish loading before tapping Done."
         ),
         refresh: true
       };
@@ -1500,7 +1634,10 @@ async function handleSendShare({ state, value, titleItem, installed, lang }) {
 
 // src/screen.js
 var GENRE_SHEET_KEY = "genre_sheet";
-var SCREEN_CACHE_KEY = "bb_screen_home_cache_v1";
+var SCREEN_CACHE_KEY = "bb_screen_home_cache_v2";
+var CATALOG_PAGE_LIMIT = 48;
+var CATALOG_MAX_ITEMS = 120;
+var GRID_CHUNK_SIZE = 48;
 function trimItemForState(item) {
   if (!item || typeof item !== "object") return null;
   const out = {
@@ -1514,9 +1651,49 @@ function trimItemForState(item) {
   if (item.backdrop) out.backdrop = item.backdrop;
   if (item.rating) out.rating = item.rating;
   if (item.ids) out.ids = item.ids;
-  if (Array.isArray(item.genres) && item.genres.length) out.genres = item.genres.slice(0, 3);
+  if (Array.isArray(item.genres) && item.genres.length) out.genres = item.genres.slice(0, 2);
   if (Array.isArray(item.badges) && item.badges.length) out.badges = item.badges.slice(0, 2);
+  if (item.calSeason) out.calSeason = item.calSeason;
+  if (item.calEpisode) out.calEpisode = item.calEpisode;
   return out;
+}
+function buildCardOpenArgs(item) {
+  const decoded = decodeRef(item?.ref);
+  const args = {
+    bbId: decoded?.bbId || String(item?.id || "").replace(/^[ms]-/, ""),
+    kind: item?.kind === "series" ? "series" : "movie",
+    title: String(item?.title || "").slice(0, 120)
+  };
+  if (decoded?.slug) args.slug = decoded.slug;
+  if (item?.year) args.year = item.year;
+  if (item?.ids?.tmdb) args.tmdb = item.ids.tmdb;
+  if (item?.calSeason && item?.calEpisode) {
+    args.season = item.calSeason;
+    args.episode = item.calEpisode;
+  }
+  return args;
+}
+function toScreenCardItem(item) {
+  if (!item || typeof item !== "object") return null;
+  const card = {
+    id: item.id,
+    ref: item.ref,
+    title: item.title,
+    kind: item.kind,
+    open: {
+      screen: {
+        args: buildCardOpenArgs(item)
+      }
+    }
+  };
+  if (item.year) card.year = item.year;
+  if (item.poster) card.poster = item.poster;
+  if (item.backdrop) card.backdrop = item.backdrop;
+  if (item.rating) card.rating = item.rating;
+  if (item.ids) card.ids = item.ids;
+  if (Array.isArray(item.genres) && item.genres.length) card.genres = item.genres.slice(0, 3);
+  if (Array.isArray(item.badges) && item.badges.length) card.badges = item.badges.slice(0, 2);
+  return card;
 }
 function mapStateItems(rawList, fallbackKind, limit = 16) {
   const arr = Array.isArray(rawList) ? rawList : [];
@@ -1542,6 +1719,13 @@ function normalizeRouteArgs(args) {
   }
   if (typeof args.slug === "string" && /^[A-Za-z0-9._-]{1,120}$/.test(args.slug)) out.slug = args.slug;
   if (typeof args.tmdb === "number" && Number.isInteger(args.tmdb) && args.tmdb > 0) out.tmdb = args.tmdb;
+  if (typeof args.season === "number" && Number.isInteger(args.season) && args.season >= 1 && args.season <= 999) {
+    out.season = args.season;
+  }
+  if (typeof args.episode === "number" && Number.isInteger(args.episode) && args.episode >= 1 && args.episode <= 9999) {
+    out.episode = args.episode;
+  }
+  if (typeof args.title === "string") out.title = args.title.slice(0, 120);
   if (typeof args.q === "string") out.q = args.q.slice(0, 120);
   if (typeof args.tab === "string" && ["explore", "catalog", "calendar", "settings"].includes(args.tab)) {
     out.tab = args.tab;
@@ -1549,15 +1733,19 @@ function normalizeRouteArgs(args) {
   return out;
 }
 async function fetchExploreBundle() {
-  const [movRes, tvRes, f4kRes] = await Promise.allSettled([
+  const [movRes, tvRes, f4kRes, recentRes] = await Promise.allSettled([
     apiGetJson("/api/list/trending_movie_week?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8e3 }),
     apiGetJson("/api/list/trending_tv_week?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8e3 }),
-    apiGetJson("/api/list/movie_4k?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8e3 })
+    apiGetJson("/api/list/movie_4k?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8e3 }),
+    apiGetJson("/api/discover/movie?page=1&sort=popularity.desc", { referer: `${BASE_URL}/explore`, timeoutMs: 8e3 })
   ]);
+  const raw4k = f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 12) : [];
+  const rawPop = recentRes.status === "fulfilled" ? mapStateItems(recentRes.value?.results, "movie", 12) : [];
   return {
     trendingMovies: movRes.status === "fulfilled" ? mapStateItems(movRes.value?.results, "movie", 14) : [],
     trendingTv: tvRes.status === "fulfilled" ? mapStateItems(tvRes.value?.results, "series", 14) : [],
-    movies4k: f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 12) : []
+    movies4k: raw4k.length > 0 ? raw4k : rawPop,
+    movies4kRef: raw4k.length > 0 ? "list:movie_4k" : "discover:movie:popularity.desc"
   };
 }
 async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
@@ -1573,38 +1761,29 @@ async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
     referer: `${BASE_URL}/explore`,
     timeoutMs: 1e4
   });
+  const totalPages = Number(data?.total_pages || data?.totalPages || 0);
+  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT);
   return {
-    items: mapStateItems(data?.results, k, 18),
-    hasMore: Number(data?.total_pages || 1) > Number(page || 1)
+    items,
+    hasMore: totalPages > 0 ? Number(page || 1) < totalPages : items.length >= 18
   };
 }
-async function fetchCalendarDays() {
-  const data = await apiGetJson("/api/tv/calendar?tz=America/Bogota", {
+async function fetchCalendarDays(week = 0) {
+  const safeWeek = Math.max(0, Number(week) || 0);
+  const data = await apiGetJson(`/api/tv/calendar?week=${safeWeek}&tz=America/Bogota`, {
     referer: `${BASE_URL}/`,
     timeoutMs: 9e3
   });
   const days = Array.isArray(data?.days) ? data.days : [];
-  return days.slice(0, 7).map((d) => ({
-    date: String(d?.date || ""),
-    items: (Array.isArray(d?.episodes) ? d.episodes : []).slice(0, 10).map((ep) => {
-      const show = ep?.show || ep;
-      const item = mapToKinoItem(
-        {
-          ...show,
-          id: show?.id || ep?.tv_id || ep?.show_id,
-          name: show?.name || show?.title || ep?.show_name,
-          poster_path: show?.poster_path || ep?.poster_path,
-          media_type: "tv",
-          play_url: show?.play_url || ep?.play_url
-        },
-        "series"
-      );
-      if (!item) return null;
-      const tag = ep?.season_number && ep?.episode_number ? `T${ep.season_number}·E${ep.episode_number}` : "";
-      if (tag) item.badges = [tag];
-      return trimItemForState(item);
-    }).filter(Boolean)
+  const mappedDays = days.slice(0, 7).map((d) => ({
+    date: String(d?.label || d?.date || ""),
+    items: (Array.isArray(d?.episodes) ? d.episodes : []).slice(0, 12).map((ep) => mapCalendarEpisodeToItem(ep, d?.date || "")).filter(Boolean).map(trimItemForState)
   })).filter((d) => d.items.length > 0);
+  return {
+    days: mappedDays,
+    week: Number.isFinite(Number(data?.week)) ? Number(data.week) : safeWeek,
+    hasMore: Boolean(data?.has_more) && mappedDays.length > 0
+  };
 }
 async function fetchDetailByArgs(args) {
   if (!args.bbId && !args.q) return null;
@@ -1625,10 +1804,136 @@ async function fetchDetailByArgs(args) {
   const raw = await apiGetJson(endpoint, { referer: `${BASE_URL}/`, timeoutMs: 9e3 });
   const mapped = mapToKinoItem({ ...raw, media_type: kind === "series" ? "tv" : "movie" }, kind);
   if (!mapped) return null;
+  const trimmed = trimItemForState(mapped);
+  if (args.season && args.episode && kind === "series") {
+    trimmed.calSeason = args.season;
+    trimmed.calEpisode = args.episode;
+    trimmed.badges = [`T${args.season}·E${args.episode}`];
+  }
   return {
-    ...trimItemForState(mapped),
+    ...trimmed,
     overview: String(raw?.overview || "").slice(0, 600),
     tmdbId: mapped.ids?.tmdb
+  };
+}
+function buildFallbackDetailFromArgs(args) {
+  if (!args?.bbId) return null;
+  const kind = args.kind === "series" ? "series" : "movie";
+  const prefix = kind === "series" ? "s" : "m";
+  const title = args.title || PLUGIN_NAME;
+  const ref = encodeRef([
+    prefix,
+    args.bbId,
+    args.slug || "",
+    args.tmdb || "",
+    title.slice(0, 60),
+    args.year || ""
+  ]);
+  return {
+    id: `${prefix}-${args.bbId}`,
+    ref,
+    title,
+    kind,
+    ...args.year ? { year: args.year } : {},
+    ...args.tmdb ? { tmdbId: args.tmdb, ids: { tmdb: args.tmdb } } : {},
+    ...args.season && args.episode ? { calSeason: args.season, calEpisode: args.episode } : {}
+  };
+}
+function encodePlayArg(item) {
+  const decoded = decodeRef(item?.ref);
+  return encodeRef([
+    item?.kind === "series" ? "series" : "movie",
+    decoded?.bbId || String(item?.id || "").replace(/^[ms]-/, ""),
+    decoded?.slug || "",
+    item?.calSeason || decoded?.season || 1,
+    item?.calEpisode || decoded?.episode || 1,
+    item?.ids?.tmdb || item?.tmdbId || decoded?.tmdbId || "",
+    String(item?.title || "").slice(0, 60),
+    item?.id || "",
+    item?.ref || ""
+  ]);
+}
+function decodePlayArg(rawArg) {
+  if (!rawArg || typeof rawArg !== "string") return null;
+  const segs = rawArg.split("|");
+  const kind = segs[0] === "series" ? "series" : "movie";
+  const bbId = segs[1] || "";
+  const slug = segs[2] || "";
+  const season = Math.max(1, Number(segs[3]) || 1);
+  const episode = Math.max(1, Number(segs[4]) || 1);
+  const tmdbId = segs[5] ? Number(segs[5]) : void 0;
+  const title = segs[6] || PLUGIN_NAME;
+  const id = segs[7] || `${kind === "series" ? "s" : "m"}-${bbId || "0"}`;
+  const ref = segs.slice(8).join("|") || encodeRef([kind === "series" ? "s" : "m", bbId, slug, tmdbId || "", title, ""]);
+  return { kind, bbId, slug, season, episode, tmdbId, title, id, ref };
+}
+async function resolvePlayProbeInfo(rawArg) {
+  const parsed = decodePlayArg(rawArg);
+  if (!parsed) return null;
+  let slug = parsed.slug;
+  if (!slug && parsed.bbId) {
+    try {
+      const endpoint = parsed.kind === "series" ? `/api/tv/${encodeURIComponent(parsed.bbId)}` : `/api/movie/${encodeURIComponent(parsed.bbId)}`;
+      const detail = await apiGetJson(endpoint, { referer: `${BASE_URL}/`, timeoutMs: 9e3 });
+      slug = sanitizeSlug(detail?.play_url || detail?.url || "");
+    } catch {
+    }
+  }
+  const playUrl = slug ? parsed.kind === "series" ? `${BASE_URL}/tv/play/${encodeURIComponent(slug)}/${parsed.season}/${parsed.episode}` : `${BASE_URL}/movie/play/${encodeURIComponent(slug)}` : "";
+  const goKind = parsed.kind === "movie" ? "play" : "title";
+  const safeRef = slug && !decodeRef(parsed.ref)?.slug ? encodeRef([
+    parsed.kind === "series" ? "s" : "m",
+    parsed.bbId,
+    slug,
+    parsed.tmdbId || "",
+    parsed.title,
+    ""
+  ]) : parsed.ref;
+  return {
+    ref: safeRef,
+    id: parsed.id,
+    kind: parsed.kind,
+    title: parsed.title,
+    slug,
+    playUrl,
+    goKind
+  };
+}
+function buildVerificationDialog(pending, lang, retryNotice = false) {
+  const shortUrl = pending.playUrl ? pending.playUrl.replace(/^https:\/\//i, "") : "bingebang.sx";
+  const bodyEs = retryNotice ? `El sitio sigue pidiendo verificación para «${pending.title}» (${shortUrl}).
+
+Abre de nuevo la ventana, espera a que termine de cargar el reproductor y luego toca «Listo» arriba.` : `Para reproducir «${pending.title}», abre la página exacta del video (${shortUrl}) y completa la verificación de seguridad.
+
+Cuando cargue el video, toca «Listo» arriba para guardar las cookies de esta y futuras reproducciones.`;
+  const bodyEn = retryNotice ? `The site still requires verification for "${pending.title}" (${shortUrl}).
+
+Open the window again, wait for the player page to finish loading, and then tap "Done" at the top.` : `To play "${pending.title}", open the exact video page (${shortUrl}) and complete the security check.
+
+Once the player loads, tap "Done" at the top to save cookies for this and future playbacks.`;
+  return {
+    title: pickText("Verificación de acceso", "Access verification", lang),
+    body: pickText(bodyEs, bodyEn, lang),
+    buttons: [
+      {
+        label: "Verificar video ahora",
+        labelEn: "Verify video now",
+        event: "verifyPendingPlay",
+        variant: "primary"
+      },
+      {
+        label: "Reproducir igual",
+        labelEn: "Try playback anyway",
+        event: "forcePendingPlay",
+        variant: "text"
+      },
+      {
+        label: "Cancelar",
+        labelEn: "Cancel",
+        event: "dismissPendingPlay",
+        variant: "text"
+      }
+    ]
   };
 }
 function buildExploreBody({ data, loading, device, lang }) {
@@ -1673,14 +1978,8 @@ function buildExploreBody({ data, loading, device, lang }) {
         icon: "play",
         autofocus: isTv,
         onPressed: {
-          go: {
-            title: {
-              ref: hero.ref,
-              kind: hero.kind,
-              id: hero.id,
-              title: hero.title
-            }
-          }
+          event: "preparePlay",
+          arg: encodePlayArg(hero)
         }
       },
       {
@@ -1747,7 +2046,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       type: "titleGrid",
       key: "explore_search_grid",
       columns: isTv ? 5 : 3,
-      items: data.searchResults.slice(0, 15)
+      items: data.searchResults.slice(0, 15).map(toScreenCardItem)
     });
     nodes.push({ type: "Spacer", height: 16 });
   } else if (data.searchEmpty) {
@@ -1769,10 +2068,10 @@ function buildExploreBody({ data, loading, device, lang }) {
     nodes.push({
       type: "titleRail",
       key: "rail_4k",
-      title: "Estrenos en 4K",
-      titleEn: "4K Releases",
-      ref: "list:movie_4k",
-      items: m4k.slice(0, 12)
+      title: data.movies4kRef === "list:movie_4k" ? "Estrenos en 4K" : "Películas populares",
+      titleEn: data.movies4kRef === "list:movie_4k" ? "4K Releases" : "Popular Movies",
+      ref: data.movies4kRef || "discover:movie:popularity.desc",
+      items: m4k.slice(0, 12).map(toScreenCardItem)
     });
     nodes.push({ type: "Spacer", height: 16 });
   }
@@ -1783,7 +2082,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       title: "Películas en tendencia",
       titleEn: "Trending Movies",
       ref: "list:trending_movie_week",
-      items: movies.slice(0, 12)
+      items: movies.slice(0, 12).map(toScreenCardItem)
     });
     nodes.push({ type: "Spacer", height: 16 });
   }
@@ -1794,7 +2093,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       title: "Series en tendencia",
       titleEn: "Trending Series",
       ref: "list:trending_tv_week",
-      items: tv.slice(0, 12)
+      items: tv.slice(0, 12).map(toScreenCardItem)
     });
   }
   return nodes;
@@ -1875,8 +2174,8 @@ function buildCatalogBody({ data, loading, device, lang }) {
       icon: "filter_list",
       title: "Catálogo filtrable",
       titleEn: "Filterable catalog",
-      text: "Toca «Aplicar filtros» para consultar títulos por plataforma y género.",
-      textEn: "Tap «Apply filters» to query titles by platform and genre."
+      text: "Toca «Explorar títulos» para consultar películas o series por plataforma y género.",
+      textEn: "Tap «Browse titles» to query titles by platform and genre."
     });
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
@@ -1888,18 +2187,26 @@ function buildCatalogBody({ data, loading, device, lang }) {
     });
     return nodes;
   }
-  nodes.push({
-    type: "titleGrid",
-    key: "catalog_grid",
-    columns: isTv ? 5 : 3,
-    items: items.slice(0, 18)
-  });
-  if (data.catalogHasMore) {
+  for (let start = 0; start < items.length; start += GRID_CHUNK_SIZE) {
+    const chunk = items.slice(start, start + GRID_CHUNK_SIZE).map(toScreenCardItem);
+    if (chunk.length === 0) continue;
+    nodes.push({
+      type: "titleGrid",
+      key: `catalog_grid_${Math.floor(start / GRID_CHUNK_SIZE)}`,
+      columns: isTv ? 5 : 3,
+      items: chunk
+    });
+    if (start + GRID_CHUNK_SIZE < items.length) {
+      nodes.push({ type: "Spacer", height: 16 });
+    }
+  }
+  if (data.catalogHasMore && items.length < CATALOG_MAX_ITEMS) {
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
-      type: "TextButton",
-      labelText: "Cargar más",
-      labelTextEn: "Load more",
+      type: "ElevatedButton",
+      key: "catalog_load_more",
+      labelText: `Cargar más (${items.length})`,
+      labelTextEn: `Load more (${items.length})`,
       icon: "expand_more",
       onPressed: { event: "loadMoreCatalog" }
     });
@@ -1935,17 +2242,30 @@ function buildCalendarBody({ data, loading, device }) {
   }
   for (let i = 0; i < days.length; i++) {
     const day = days[i];
+    const items = Array.isArray(day.items) ? day.items.slice(0, isTv ? 10 : 8).map(toScreenCardItem) : [];
+    if (!items.length) continue;
     nodes.push({
       type: "titleRail",
       key: `cal_day_${i}`,
       title: day.date || "Próximamente",
-      items: day.items.slice(0, isTv ? 10 : 8)
+      items
     });
     if (i < days.length - 1) nodes.push({ type: "Spacer", height: 16 });
   }
+  if (data.calendarHasMore && (Number(data.calendarWeek) || 0) < 2) {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "calendar_load_more",
+      labelText: "Cargar más episodios",
+      labelTextEn: "Load more episodes",
+      icon: "expand_more",
+      onPressed: { event: "loadMoreCalendar" }
+    });
+  }
   return nodes;
 }
-function buildSettingsBody({ data, installed, lang }) {
+function buildSettingsBody({ data, installed }) {
   const hasCookie = Boolean(getStoredSessionCookie());
   const socialInstalled = installed?.[SOCIAL_REPO] === true;
   const nodes = [
@@ -1964,8 +2284,8 @@ function buildSettingsBody({ data, installed, lang }) {
         { type: "Spacer", height: 16 },
         {
           type: "Text",
-          text: hasCookie ? "Sesión verificada guardada para reproducción directa." : "Modo directo activo. Si usas VPN y el servidor pide verificación, abre la ventana visual abajo.",
-          textEn: hasCookie ? "Verified session saved for direct playback." : "Direct mode active. If a VPN triggers verification, use the visual window below.",
+          text: hasCookie ? "Sesión verificada guardada para reproducción directa." : "Modo directo activo. Si pide verificación al reproducir o aquí, completa el paso y toca «Listo» arriba para guardar cookies.",
+          textEn: hasCookie ? "Verified session saved for direct playback." : "Direct mode active. If verification is requested, complete the check and tap Done at the top to save cookies.",
           style: "p",
           color: hasCookie ? "success" : "muted"
         }
@@ -2090,38 +2410,34 @@ function buildDetailTree({ detail, routeArgs, device, lang, state }) {
       }
     });
   } else {
+    const playArg = encodePlayArg(detail);
+    const epTag = detail.calSeason && detail.calEpisode ? ` · T${detail.calSeason}·E${detail.calEpisode}` : "";
     bodyChildren.push({
       type: "heroCard",
       key: "detail_hero",
       title: detail.title,
-      text: [detail.year, detail.rating ? `★ ${detail.rating}` : ""].filter(Boolean).join(" · ") || "BingeBang",
+      text: ([detail.year, detail.rating ? `★ ${detail.rating}` : ""].filter(Boolean).join(" · ") || "BingeBang") + epTag,
       ...detail.backdrop || detail.poster ? { image: detail.backdrop || detail.poster } : {},
       buttons: [
         {
           type: "ElevatedButton",
-          labelText: "Abrir título",
-          labelTextEn: "Open title",
+          labelText: detail.kind === "movie" ? "Reproducir" : "Ver episodios",
+          labelTextEn: detail.kind === "movie" ? "Play now" : "Watch episodes",
           icon: "play",
           autofocus: isTv,
           onPressed: {
-            go: {
-              title: {
-                ref: detail.ref,
-                kind: detail.kind,
-                id: detail.id,
-                title: detail.title
-              }
-            }
+            event: "preparePlay",
+            arg: playArg
           }
         },
         {
           type: "TextButton",
-          labelText: "Compartir",
-          labelTextEn: "Share",
-          icon: "share",
+          labelText: "Verificar video",
+          labelTextEn: "Verify video",
+          icon: "lock",
           onPressed: {
-            event: "openShare",
-            arg: encodeRef([detail.title, detail.kind, detail.tmdbId || ""])
+            event: "promptVerifyPlay",
+            arg: playArg
           }
         }
       ]
@@ -2261,7 +2577,7 @@ async function screen(ctx = {}) {
       try {
         detail = await fetchDetailByArgs(routeArgs);
       } catch {
-        detail = null;
+        detail = buildFallbackDetailFromArgs(routeArgs);
       }
     }
     return buildDetailTree({ detail, routeArgs, device, lang, state });
@@ -2304,7 +2620,6 @@ async function screenEvent(event = {}) {
   const arg = evObj?.arg ?? null;
   const value = evObj?.value;
   const lang = event?.lang || (typeof kino !== "undefined" ? kino.lang : "es-CO");
-  const device = event?.device || "phone";
   const installed = event?.installed || {};
   const state = event?.state && typeof event.state === "object" ? { ...event.state } : {};
   const routeName = event?.route?.name || "main";
@@ -2312,10 +2627,24 @@ async function screenEvent(event = {}) {
   if (name === "open") {
     if (routeName === "detail") {
       try {
-        const detail = await fetchDetailByArgs(routeArgs);
-        return { state: { ...state, detail, loaded: true } };
+        const detail = await fetchDetailByArgs(routeArgs) || buildFallbackDetailFromArgs(routeArgs);
+        return { state: { ...state, detail, pendingPlay: null, loaded: true } };
       } catch {
-        return { state: { ...state, loaded: true } };
+        return { state: { ...state, detail: buildFallbackDetailFromArgs(routeArgs), pendingPlay: null, loaded: true } };
+      }
+    }
+    if (routeName === "main" && (routeArgs.bbId || routeArgs.q)) {
+      let detail = null;
+      try {
+        detail = await fetchDetailByArgs(routeArgs) || buildFallbackDetailFromArgs(routeArgs);
+      } catch {
+        detail = buildFallbackDetailFromArgs(routeArgs);
+      }
+      if (detail) {
+        return {
+          state: { ...state, detail, pendingPlay: null, loaded: true },
+          route: { push: "detail", args: routeArgs }
+        };
       }
     }
     try {
@@ -2341,6 +2670,178 @@ async function screenEvent(event = {}) {
         }
       };
     }
+  }
+  if (name === "preparePlay" || name === "promptVerifyPlay") {
+    const info = await resolvePlayProbeInfo(typeof arg === "string" ? arg : "");
+    if (!info) {
+      return {
+        toast: {
+          text: pickText("No se pudo abrir la referencia de reproducción.", "Could not open playback reference.", lang),
+          role: "warning"
+        }
+      };
+    }
+    if (name === "promptVerifyPlay") {
+      if (!info.playUrl) {
+        return {
+          go: {
+            [info.goKind]: {
+              ref: info.ref,
+              kind: info.kind,
+              id: info.id,
+              title: info.title
+            }
+          }
+        };
+      }
+      return {
+        state: { ...state, pendingPlay: info },
+        dialog: buildVerificationDialog(info, lang, false)
+      };
+    }
+    if (!info.playUrl) {
+      return {
+        go: {
+          [info.goKind]: {
+            ref: info.ref,
+            kind: info.kind,
+            id: info.id,
+            title: info.title
+          }
+        }
+      };
+    }
+    try {
+      const playRes = await kino.fetch(info.playUrl, {
+        headers: buildHeaders({
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: `${BASE_URL}/`
+        }),
+        timeoutMs: 1e4
+      });
+      const html = playRes.text();
+      if (isPlayResponseBlocked(playRes, html)) {
+        return {
+          state: { ...state, pendingPlay: info },
+          dialog: buildVerificationDialog(info, lang, false)
+        };
+      }
+      await ensurePlayerEnv(info.playUrl);
+    } catch {
+      return {
+        state: { ...state, pendingPlay: info },
+        dialog: buildVerificationDialog(info, lang, false)
+      };
+    }
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [info.goKind]: {
+          ref: info.ref,
+          kind: info.kind,
+          id: info.id,
+          title: info.title
+        }
+      }
+    };
+  }
+  if (name === "verifyPendingPlay") {
+    const pending = state.pendingPlay;
+    if (!pending || !pending.playUrl) {
+      return {
+        toast: {
+          text: pickText("No hay un video pendiente por verificar.", "No pending video to verify.", lang),
+          role: "info"
+        }
+      };
+    }
+    let outcome;
+    try {
+      outcome = await openVisualVerificationWindow({
+        url: pending.playUrl,
+        title: pending.title
+      });
+    } catch (err) {
+      return {
+        toast: {
+          text: err?.userMessage || pickText(
+            "La ventana visual no está disponible. Pega tu cookie en Ajustes.",
+            "Visual browser unavailable. Paste your cookie in Settings.",
+            lang
+          ),
+          role: "warning"
+        }
+      };
+    }
+    if (!outcome.ok) {
+      return {
+        state: { ...state, pendingPlay: null },
+        toast: {
+          text: pickText("Verificación cancelada.", "Verification cancelled.", lang),
+          role: "info"
+        }
+      };
+    }
+    let stillBlocked = false;
+    try {
+      const recheck = await kino.fetch(pending.playUrl, {
+        headers: buildHeaders({
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: `${BASE_URL}/`
+        }),
+        timeoutMs: 1e4
+      });
+      const recheckHtml = recheck.text();
+      stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
+      if (!stillBlocked) {
+        await ensurePlayerEnv(pending.playUrl);
+      }
+    } catch {
+      stillBlocked = !outcome.saved;
+    }
+    if (stillBlocked) {
+      return {
+        state: { ...state, pendingPlay: pending },
+        dialog: buildVerificationDialog(pending, lang, true)
+      };
+    }
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [pending.goKind || "title"]: {
+          ref: pending.ref,
+          kind: pending.kind,
+          id: pending.id,
+          title: pending.title
+        }
+      },
+      toast: {
+        text: pickText(
+          "Acceso verificado y cookies guardadas. Abriendo reproducción...",
+          "Access verified and cookies saved. Opening playback...",
+          lang
+        ),
+        role: "success"
+      }
+    };
+  }
+  if (name === "forcePendingPlay") {
+    const pending = state.pendingPlay;
+    if (!pending) return {};
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [pending.goKind || "title"]: {
+          ref: pending.ref,
+          kind: pending.kind,
+          id: pending.id,
+          title: pending.title
+        }
+      }
+    };
+  }
+  if (name === "dismissPendingPlay") {
+    return { state: { ...state, pendingPlay: null } };
   }
   if (name === "reload") {
     try {
@@ -2382,7 +2883,10 @@ async function screenEvent(event = {}) {
     }
     if (dest === "calendar" && (!Array.isArray(next.calendarDays) || next.calendarDays.length === 0)) {
       try {
-        next.calendarDays = await fetchCalendarDays();
+        const cal = await fetchCalendarDays(0);
+        next.calendarDays = cal.days;
+        next.calendarWeek = cal.week;
+        next.calendarHasMore = cal.hasMore;
       } catch {
         next.calendarDays = [];
       }
@@ -2480,17 +2984,24 @@ async function screenEvent(event = {}) {
         page: nextPage
       });
       const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
-      const merged = [...existing, ...res.items].slice(0, 36);
+      const seenIds = new Set(existing.map((it) => it.id));
+      const added = res.items.filter((it) => it && !seenIds.has(it.id));
+      const merged = [...existing, ...added].slice(0, CATALOG_MAX_ITEMS);
       return {
         state: {
           ...state,
           catalogItems: merged,
           catalogPage: nextPage,
-          catalogHasMore: res.hasMore && merged.length < 36
+          catalogHasMore: added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS
         }
       };
     } catch {
-      return {};
+      return {
+        toast: {
+          text: pickText("No se pudieron cargar más títulos.", "Could not load more titles.", lang),
+          role: "warning"
+        }
+      };
     }
   }
   if (name === "filterGenres") {
@@ -2503,12 +3014,43 @@ async function screenEvent(event = {}) {
   }
   if (name === "loadCalendar") {
     try {
-      const days = await fetchCalendarDays();
-      return { state: { ...state, nav: "calendar", calendarDays: days } };
+      const cal = await fetchCalendarDays(0);
+      return {
+        state: {
+          ...state,
+          nav: "calendar",
+          calendarDays: cal.days,
+          calendarWeek: cal.week,
+          calendarHasMore: cal.hasMore
+        }
+      };
     } catch {
       return {
         toast: {
           text: pickText("No se pudo cargar el calendario.", "Could not load calendar.", lang),
+          role: "warning"
+        }
+      };
+    }
+  }
+  if (name === "loadMoreCalendar") {
+    const nextWeek = (Number(state.calendarWeek) || 0) + 1;
+    try {
+      const cal = await fetchCalendarDays(nextWeek);
+      const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
+      const merged = [...existing, ...cal.days].slice(0, 21);
+      return {
+        state: {
+          ...state,
+          calendarDays: merged,
+          calendarWeek: cal.week,
+          calendarHasMore: cal.hasMore && nextWeek < 2
+        }
+      };
+    } catch {
+      return {
+        toast: {
+          text: pickText("No se pudieron cargar más episodios.", "Could not load more episodes.", lang),
           role: "warning"
         }
       };

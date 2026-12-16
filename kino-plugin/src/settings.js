@@ -1,21 +1,61 @@
 import {
   BASE_URL,
-  STORAGE_SEARCH_TOKEN_KEY,
-  STORAGE_SESSION_COOKIE_KEY,
+  VISUAL_COOKIE_NAMES,
   pickText,
 } from "./constants.js";
-import { getStoredSessionCookie } from "./client.js";
+import {
+  clearStoredSession,
+  getStoredSessionCookie,
+  saveVisualBrowserSession,
+} from "./client.js";
+
+export async function openVisualVerificationWindow({ url, title } = {}) {
+  const canVisual =
+    typeof kino.visualBrowser === "object" &&
+    kino.visualBrowser !== null &&
+    kino.visualBrowser.available === true;
+
+  if (!canVisual) {
+    throw kino.error("unavailable", "visual_browser_unavailable", {
+      userMessage: pickText(
+        "La ventana visual no está disponible en este dispositivo. Pega tu cookie en ajustes.",
+        "Visual browser is unavailable on this device. Paste your cookie in settings."
+      ),
+    });
+  }
+
+  const targetUrl = typeof url === "string" && url.startsWith("https://") ? url : `${BASE_URL}/explore`;
+  // Omitimos doneWhen a propósito para que Kino muestre siempre el botón «Listo» arriba
+  // y la persona pueda confirmar justo después de superar Cloudflare o cargar el reproductor.
+  const res = await kino.visualBrowser.open({
+    url: targetUrl,
+    title: String(title || "BingeBang").slice(0, 60),
+    collect: {
+      cookies: VISUAL_COOKIE_NAMES,
+      finalUrl: true,
+    },
+    userAgent: "browser",
+    timeoutMs: 180000,
+  });
+
+  if (res?.status === "done") {
+    const { saved, names } = saveVisualBrowserSession(res);
+    return { ok: true, status: "done", saved, names, finalUrl: res.finalUrl || targetUrl };
+  }
+
+  return { ok: false, status: res?.status || "closed", saved: false, names: [] };
+}
 
 export async function validateSettings(draft) {
   await Promise.resolve();
   const session = typeof draft?.bbSession === "string" ? draft.bbSession.trim() : "";
-  if (session.length > 2048) {
+  if (session.length > 500) {
     return {
       accepted: false,
       fieldErrors: {
         bbSession: pickText(
-          "La cookie es demasiado larga (máximo 2048 caracteres).",
-          "Cookie value is too long (max 2048 characters)."
+          "La cookie es demasiado larga (máximo 500 caracteres).",
+          "Cookie value is too long (max 500 characters)."
         ),
       },
     };
@@ -29,15 +69,15 @@ export async function settingsStatus() {
   if (cookie) {
     return {
       sessionStatus: pickText(
-        "Sesión verificada activa (cookie guardada).",
-        "Verified session active (cookie saved)."
+        "Sesión verificada activa (cookies guardadas).",
+        "Verified session active (cookies saved)."
       ),
     };
   }
   return {
     sessionStatus: pickText(
-      "Sin sesión manual (acceso directo activo; solo se requiere si tu VPN pide verificación).",
-      "No manual session (direct mode active; only needed if your VPN triggers verification)."
+      "Sin sesión guardada (acceso directo activo; si pide verificación al reproducir, usa la ventana visual).",
+      "No saved session (direct mode active; if playback prompts for verification, use the visual window)."
     ),
   };
 }
@@ -46,12 +86,7 @@ export async function action(key) {
   await Promise.resolve();
 
   if (key === "clearSession") {
-    try {
-      kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
-      kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
-    } catch {
-      // ignore
-    }
+    clearStoredSession();
     return {
       message: pickText(
         "Se borró la sesión guardada.",
@@ -63,45 +98,26 @@ export async function action(key) {
   }
 
   if (key === "verifyAccess") {
-    const canVisual =
-      typeof kino.visualBrowser === "object" &&
-      kino.visualBrowser !== null &&
-      kino.visualBrowser.available === true;
-
-    if (!canVisual) {
-      throw kino.error("unavailable", "visual_browser_unavailable", {
-        userMessage: pickText(
-          "La ventana visual no está disponible en este dispositivo. Pega tu cookie bb_session en ajustes.",
-          "Visual browser is unavailable on this device. Paste your bb_session cookie in settings."
-        ),
-      });
-    }
-
-    const res = await kino.visualBrowser.open({
+    const outcome = await openVisualVerificationWindow({
       url: `${BASE_URL}/explore`,
       title: "BingeBang",
-      doneWhen: { cookies: ["bb_session"] },
-      collect: {
-        cookies: ["bb_session"],
-        storeAs: { setting: "bbSession", format: "header" },
-      },
-      timeoutMs: 180000,
     });
 
-    if (res?.status === "done") {
-      if (res.cookies && typeof res.cookies.bb_session === "string") {
-        try {
-          kino.storage.set(STORAGE_SESSION_COOKIE_KEY, `bb_session=${res.cookies.bb_session}`, {
-            ttlMs: 24 * 60 * 60 * 1000,
-          });
-        } catch {
-          // stored setting handles it too
-        }
-      }
+    if (outcome.ok && outcome.saved) {
       return {
         message: pickText(
-          "Acceso verificado correctamente.",
-          "Access verified successfully."
+          `Acceso verificado y guardado (${outcome.names.join(", ") || "cookies"}).`,
+          `Access verified and saved (${outcome.names.join(", ") || "cookies"}).`
+        ),
+        refresh: true,
+      };
+    }
+
+    if (outcome.ok && !outcome.saved) {
+      return {
+        message: pickText(
+          "Se tocó «Listo», pero el sitio aún no entregó cookies de verificación. Espera a que cargue la página antes de tocar «Listo».",
+          "You tapped Done before verification cookies were issued. Wait for the page to finish loading before tapping Done."
         ),
         refresh: true,
       };

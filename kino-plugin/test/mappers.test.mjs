@@ -9,6 +9,8 @@ import {
   extractPlayableUrlFromText,
   extractSearchTokenFromHtml,
   extractTicketFromHtml,
+  isPlayResponseBlocked,
+  mapCalendarEpisodeToItem,
   mapToKinoItem,
   sanitizeSlug,
 } from "../src/mappers.js";
@@ -44,6 +46,24 @@ test("mappers parse slugs, refs, genres, and items accurately", () => {
   assert.deepEqual(mapped.genres, ["accion", "ciencia-ficcion"]);
 
   assert.equal(mapToKinoItem({ id: 99, name: "Someone", media_type: "person" }), null);
+
+  const cal1 = mapCalendarEpisodeToItem({
+    episode_id: 26860231,
+    show_id: 28537,
+    show_name: "Coven Academy",
+    show_backdrop: "/mGFtH5pUXDd4hSXUfl8HnHlRWJV.jpg",
+    show_url: "/tv/watch/coven-academy-xolvbb",
+    still_path: "https://static.tvmaze.com/uploads/images/original_untouched/643/1609855.jpg",
+    season: 1,
+    episode: 19,
+  });
+  assert.equal(cal1.id, "s-28537");
+  assert.equal(cal1.poster, "https://image.tmdb.org/t/p/w500/mGFtH5pUXDd4hSXUfl8HnHlRWJV.jpg");
+  assert.equal(cal1.backdrop, "https://image.tmdb.org/t/p/w1280/mGFtH5pUXDd4hSXUfl8HnHlRWJV.jpg");
+  assert.deepEqual(cal1.badges, ["T1·E19"]);
+  assert.equal(decodeRef(cal1.ref).slug, "coven-academy-xolvbb");
+
+  assert.equal(isPlayResponseBlocked({ status: 403, headers: {} }, "<html>Just a moment</html>"), true);
 });
 
 test("HTML/stream extractors handle Turnstile, tickets, bb-st, m3u8, and embeds", () => {
@@ -109,7 +129,7 @@ test("resolve rejects Turnstile gate cleanly without calling kino.browser.captur
   await withMockKino(mockKino, async () => {
     await assert.rejects(
       () => resolve("m|12|inception-2010-uyknsn|27205|Inception|2010"),
-      (err) => err.code === "unavailable" && err.message === "turnstile_gate" && err.userMessage.length > 0
+      (err) => err.code === "auth_required" && err.message === "turnstile_gate" && err.userMessage.length > 0
     );
     assert.equal(browserCalled, false);
   });

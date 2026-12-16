@@ -2,6 +2,14 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.1] - 2026-12-16
+
+### Fixed
+- **Visual Browser ("Listo" & Cookies)**: Removed `doneWhen` so Kino always displays the **Listo / Done** confirmation button in the verification window, collected `cf_clearance`, `bb_session`, and `__cf_bm` directly with `userAgent: "browser"`, and persisted the matching `User-Agent` so Cloudflare clearance stays valid across `kino.fetch` and video stream requests.
+- **Load More Pagination**: Fixed `buildCatalogBody` truncating `titleGrid` back to 18 items, chunked grids cleanly under Kino's 60-title limit so every `"Cargar más"` tap shows newly fetched pages, added multi-week `"Cargar más episodios"` in Calendar, and fixed `browse()` so Popular Movies/Series paginate via `discover:*`.
+- **Pre-Playback Exact Video Verification**: Added a pre-playback probe (`preparePlay`) before starting or navigating to playback that detects Cloudflare gates on the exact video URL (`/movie/play/...` or `/tv/play/...`), prompts the user via an interactive dialog to open the visual verification window directly on that video URL, saves the cookies + User-Agent, and launches playback automatically—re-prompting cleanly whenever verification is needed again.
+- **Calendar Images & Metadata**: Mapped `show_backdrop`, `still_path`, `show_url`, `season`, and `episode` from `/api/tv/calendar` so episode posters, backdrops, and `T#·E#` badges display properly in both the Calendar tab and Kino Browse.
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

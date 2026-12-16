@@ -12,16 +12,18 @@ import {
   buildHeaders,
   ensurePlayerEnv,
   fetchSpanishSubtitles,
+  getEffectiveUserAgent,
   getSearchToken,
   lookupTmdbId,
 } from "./client.js";
 import {
   decodeRef,
-  detectTurnstileGate,
   encodeRef,
   extractIframeUrlFromText,
   extractPlayableUrlFromText,
   extractTicketFromHtml,
+  isPlayResponseBlocked,
+  mapCalendarEpisodeToItem,
   mapToKinoItem,
   sanitizeSlug,
   tmdbImageUrl,
@@ -161,7 +163,7 @@ export async function home() {
     {
       id: "popular_movies",
       title: pickText("Películas populares", "Popular Movies"),
-      ref: "list:movie_popular",
+      ref: "discover:movie:popularity.desc",
       genre: "peliculas",
       path: "/api/list/movie_popular?page=1",
       kind: "movie",
@@ -169,7 +171,7 @@ export async function home() {
     {
       id: "popular_tv",
       title: pickText("Series populares", "Popular Series"),
-      ref: "list:tv_popular",
+      ref: "discover:tv:popularity.desc",
       genre: "series",
       path: "/api/list/tv_popular?page=1",
       kind: "series",
@@ -270,7 +272,8 @@ export async function browse(ref, cursor) {
   const page = Math.max(1, Number(cursor) || 1);
 
   if (rawRef === "calendar") {
-    const data = await apiGetJson("/api/tv/calendar?tz=America/Bogota", {
+    const week = Math.max(0, page - 1);
+    const data = await apiGetJson(`/api/tv/calendar?week=${week}&tz=America/Bogota`, {
       referer: `${BASE_URL}/`,
     });
     const days = Array.isArray(data?.days) ? data.days : [];
@@ -279,31 +282,24 @@ export async function browse(ref, cursor) {
     for (const day of days) {
       const eps = Array.isArray(day?.episodes) ? day.episodes : [];
       for (const ep of eps) {
-        const show = ep?.show || ep;
-        const mapped = mapToKinoItem(
-          {
-            ...show,
-            id: show.id || ep.tv_id || ep.show_id,
-            name: show.name || show.title || ep.show_name,
-            poster_path: show.poster_path || ep.poster_path,
-            media_type: "tv",
-            play_url: show.play_url || ep.play_url,
-          },
-          "series"
-        );
+        const mapped = mapCalendarEpisodeToItem(ep, day?.date || "");
         if (mapped && !seen.has(mapped.id)) {
           seen.add(mapped.id);
-          if (day?.date) mapped.badges = [String(day.date)];
           items.push(mapped);
+          if (items.length >= 100) break;
         }
       }
+      if (items.length >= 100) break;
     }
-    return { items };
+    return {
+      items,
+      next: data?.has_more && week < 6 ? String(page + 1) : undefined,
+    };
   }
 
   if (rawRef.startsWith("discover:")) {
     const parts = rawRef.split(":");
-    const kind = parts[1] === "tv" ? "tv" : "movie";
+    const kind = parts[1] === "tv" || parts[1] === "series" ? "tv" : "movie";
     const sort = parts[2] || "popularity.desc";
     const genre = parts[3] || "";
     const provider = parts[4] || "";
@@ -335,7 +331,7 @@ export async function browse(ref, cursor) {
   });
   const items = mapListResults(data, fallbackKind);
   const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-  const hasMore = totalPages ? page < totalPages : items.length >= 18;
+  const hasMore = totalPages > 0 && page < totalPages;
   return {
     items,
     next: hasMore && page < 25 ? String(page + 1) : undefined,
@@ -456,17 +452,18 @@ async function resolveLazyServerRef(decoded) {
     timeoutMs: 12000,
   });
   const html = pageRes.text();
-  if (detectTurnstileGate(html)) {
-    throw kino.error("unavailable", "turnstile_gate", {
+  if (isPlayResponseBlocked(pageRes, html)) {
+    throw kino.error("auth_required", "turnstile_gate", {
       userMessage: pickText(
-        "El servidor pidió verificación de acceso por red o VPN. Abre la pantalla del complemento y verifica tu sesión.",
-        "Access verification was requested due to network or VPN. Open the extension screen to verify your session."
+        "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
+        "Access verification requested. Start playback from BingeBang to verify this video."
       ),
     });
   }
 
   const ticket = extractTicketFromHtml(html);
   await ensurePlayerEnv(referer);
+  const streamUa = getEffectiveUserAgent();
 
   const q = `src=${encodeURIComponent(decoded.src)}${decoded.f ? `&f=${encodeURIComponent(decoded.f)}` : ""}${decoded.fn ? `&fn=${encodeURIComponent(decoded.fn)}` : ""}`;
   const res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
@@ -486,7 +483,7 @@ async function resolveLazyServerRef(decoded) {
     return {
       url: streamUrl,
       mime: inferMime(streamUrl),
-      headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+      headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
       label: decoded.label,
       expiresInSeconds: 7200,
     };
@@ -638,12 +635,12 @@ export async function resolve(ref) {
   }
 
   const html = playRes.text();
-  if (detectTurnstileGate(html)) {
+  if (isPlayResponseBlocked(playRes, html)) {
     // Nunca usar el navegador oculto para saltar Turnstile
-    throw kino.error("unavailable", "turnstile_gate", {
+    throw kino.error("auth_required", "turnstile_gate", {
       userMessage: pickText(
-        "El sitio pidió verificación de acceso (red o VPN). Abre la pantalla principal para verificar tu sesión.",
-        "Access check required (network or VPN). Open the main screen to verify your session."
+        "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
+        "Access verification required. Open this title inside BingeBang to verify this video."
       ),
     });
   }
@@ -651,6 +648,7 @@ export async function resolve(ref) {
   const ticket = extractTicketFromHtml(html);
   const { f, fn, subId } = pickSourceQueryParams(html);
   await ensurePlayerEnv(playUrl);
+  const streamUa = getEffectiveUserAgent();
 
   const directHtmlUrl = extractPlayableUrlFromText(html);
   const alternatives = [];
@@ -687,7 +685,7 @@ export async function resolve(ref) {
               primaryStream = {
                 url: srv.direct,
                 mime: inferMime(srv.direct),
-                headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+                headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                 label: srv.label,
               };
             } else if (srv.src) {
@@ -707,7 +705,7 @@ export async function resolve(ref) {
                   primaryStream = {
                     url: resolvedUrl,
                     mime: inferMime(resolvedUrl),
-                    headers: { Referer: `${BASE_URL}/`, "User-Agent": DEFAULT_UA },
+                    headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                     label: srv.label,
                   };
                   continue;
@@ -755,7 +753,7 @@ export async function resolve(ref) {
     primaryStream = {
       url: directHtmlUrl,
       mime: inferMime(directHtmlUrl),
-      headers: { Referer: playUrl, "User-Agent": DEFAULT_UA },
+      headers: { Referer: playUrl, "User-Agent": streamUa },
       label: `${PLUGIN_NAME} Directo`,
     };
   }
@@ -775,7 +773,7 @@ export async function resolve(ref) {
     primaryStream = {
       url: cap.url,
       mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: playUrl, "User-Agent": DEFAULT_UA },
+      headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
       label: `${PLUGIN_NAME} Auto`,
     };
   }

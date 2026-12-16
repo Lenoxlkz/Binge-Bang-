@@ -1,7 +1,7 @@
 {
   "id": "bingebang-kino",
   "name": "BingeBang",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 9,
   "entry": "plugin.js",
   "icon": "icon.png",
@@ -47,8 +47,8 @@
       "label": "Acceso y verificación",
       "labelEn": "Access and verification",
       "type": "section",
-      "hint": "Si usas VPN o proxy, BingeBang puede pedir una verificación rápida. Usa la ventana visual o pega tu cookie bb_session aquí.",
-      "hintEn": "If you use a VPN or proxy, BingeBang may ask for a quick check. Use the visual browser or paste your bb_session cookie here."
+      "hint": "Si BingeBang pide verificación, abre la ventana visual, completa el paso y toca «Listo» arriba para guardar las cookies.",
+      "hintEn": "If BingeBang asks for verification, open the visual window, complete the check, and tap Done at the top to save cookies."
     },
     {
       "key": "verifyAccess",
@@ -58,11 +58,11 @@
     },
     {
       "key": "bbSession",
-      "label": "Cookie bb_session (opcional)",
-      "labelEn": "bb_session cookie (optional)",
+      "label": "Cookies manuales (opcional)",
+      "labelEn": "Manual cookies (optional)",
       "type": "password",
-      "hint": "Solo si usas VPN y no puedes abrir la ventana visual",
-      "hintEn": "Only needed on VPN when visual verification is unavailable"
+      "hint": "Solo si usas VPN y no puedes abrir la ventana visual (cf_clearance / bb_session)",
+      "hintEn": "Only needed when visual verification is unavailable (cf_clearance / bb_session)"
     },
     {
       "key": "clearSession",

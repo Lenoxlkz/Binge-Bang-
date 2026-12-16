@@ -7,8 +7,21 @@ import {
   SORTS,
   pickText,
 } from "./constants.js";
-import { apiGetJson, getStoredSessionCookie } from "./client.js";
-import { decodeRef, encodeRef, mapToKinoItem, tmdbImageUrl } from "./mappers.js";
+import {
+  apiGetJson,
+  buildHeaders,
+  ensurePlayerEnv,
+  getStoredSessionCookie,
+} from "./client.js";
+import {
+  decodeRef,
+  encodeRef,
+  isPlayResponseBlocked,
+  mapCalendarEpisodeToItem,
+  mapToKinoItem,
+  sanitizeSlug,
+} from "./mappers.js";
+import { openVisualVerificationWindow } from "./settings.js";
 import {
   SHARE_SHEET_KEY,
   buildDefaultShareText,
@@ -17,7 +30,10 @@ import {
 } from "./share.js";
 
 const GENRE_SHEET_KEY = "genre_sheet";
-const SCREEN_CACHE_KEY = "bb_screen_home_cache_v1";
+const SCREEN_CACHE_KEY = "bb_screen_home_cache_v2";
+const CATALOG_PAGE_LIMIT = 48;
+const CATALOG_MAX_ITEMS = 120;
+const GRID_CHUNK_SIZE = 48;
 
 function trimItemForState(item) {
   if (!item || typeof item !== "object") return null;
@@ -32,9 +48,51 @@ function trimItemForState(item) {
   if (item.backdrop) out.backdrop = item.backdrop;
   if (item.rating) out.rating = item.rating;
   if (item.ids) out.ids = item.ids;
-  if (Array.isArray(item.genres) && item.genres.length) out.genres = item.genres.slice(0, 3);
+  if (Array.isArray(item.genres) && item.genres.length) out.genres = item.genres.slice(0, 2);
   if (Array.isArray(item.badges) && item.badges.length) out.badges = item.badges.slice(0, 2);
+  if (item.calSeason) out.calSeason = item.calSeason;
+  if (item.calEpisode) out.calEpisode = item.calEpisode;
   return out;
+}
+
+function buildCardOpenArgs(item) {
+  const decoded = decodeRef(item?.ref);
+  const args = {
+    bbId: decoded?.bbId || String(item?.id || "").replace(/^[ms]-/, ""),
+    kind: item?.kind === "series" ? "series" : "movie",
+    title: String(item?.title || "").slice(0, 120),
+  };
+  if (decoded?.slug) args.slug = decoded.slug;
+  if (item?.year) args.year = item.year;
+  if (item?.ids?.tmdb) args.tmdb = item.ids.tmdb;
+  if (item?.calSeason && item?.calEpisode) {
+    args.season = item.calSeason;
+    args.episode = item.calEpisode;
+  }
+  return args;
+}
+
+function toScreenCardItem(item) {
+  if (!item || typeof item !== "object") return null;
+  const card = {
+    id: item.id,
+    ref: item.ref,
+    title: item.title,
+    kind: item.kind,
+    open: {
+      screen: {
+        args: buildCardOpenArgs(item),
+      },
+    },
+  };
+  if (item.year) card.year = item.year;
+  if (item.poster) card.poster = item.poster;
+  if (item.backdrop) card.backdrop = item.backdrop;
+  if (item.rating) card.rating = item.rating;
+  if (item.ids) card.ids = item.ids;
+  if (Array.isArray(item.genres) && item.genres.length) card.genres = item.genres.slice(0, 3);
+  if (Array.isArray(item.badges) && item.badges.length) card.badges = item.badges.slice(0, 2);
+  return card;
 }
 
 function mapStateItems(rawList, fallbackKind, limit = 16) {
@@ -62,6 +120,13 @@ function normalizeRouteArgs(args) {
   }
   if (typeof args.slug === "string" && /^[A-Za-z0-9._-]{1,120}$/.test(args.slug)) out.slug = args.slug;
   if (typeof args.tmdb === "number" && Number.isInteger(args.tmdb) && args.tmdb > 0) out.tmdb = args.tmdb;
+  if (typeof args.season === "number" && Number.isInteger(args.season) && args.season >= 1 && args.season <= 999) {
+    out.season = args.season;
+  }
+  if (typeof args.episode === "number" && Number.isInteger(args.episode) && args.episode >= 1 && args.episode <= 9999) {
+    out.episode = args.episode;
+  }
+  if (typeof args.title === "string") out.title = args.title.slice(0, 120);
   if (typeof args.q === "string") out.q = args.q.slice(0, 120);
   if (typeof args.tab === "string" && ["explore", "catalog", "calendar", "settings"].includes(args.tab)) {
     out.tab = args.tab;
@@ -70,16 +135,21 @@ function normalizeRouteArgs(args) {
 }
 
 async function fetchExploreBundle() {
-  const [movRes, tvRes, f4kRes] = await Promise.allSettled([
+  const [movRes, tvRes, f4kRes, recentRes] = await Promise.allSettled([
     apiGetJson("/api/list/trending_movie_week?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8000 }),
     apiGetJson("/api/list/trending_tv_week?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8000 }),
     apiGetJson("/api/list/movie_4k?page=1", { referer: `${BASE_URL}/`, timeoutMs: 8000 }),
+    apiGetJson("/api/discover/movie?page=1&sort=popularity.desc", { referer: `${BASE_URL}/explore`, timeoutMs: 8000 }),
   ]);
+
+  const raw4k = f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 12) : [];
+  const rawPop = recentRes.status === "fulfilled" ? mapStateItems(recentRes.value?.results, "movie", 12) : [];
 
   return {
     trendingMovies: movRes.status === "fulfilled" ? mapStateItems(movRes.value?.results, "movie", 14) : [],
     trendingTv: tvRes.status === "fulfilled" ? mapStateItems(tvRes.value?.results, "series", 14) : [],
-    movies4k: f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 12) : [],
+    movies4k: raw4k.length > 0 ? raw4k : rawPop,
+    movies4kRef: raw4k.length > 0 ? "list:movie_4k" : "discover:movie:popularity.desc",
   };
 }
 
@@ -99,42 +169,38 @@ async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
     referer: `${BASE_URL}/explore`,
     timeoutMs: 10000,
   });
+  const totalPages = Number(data?.total_pages || data?.totalPages || 0);
+  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT);
   return {
-    items: mapStateItems(data?.results, k, 18),
-    hasMore: Number(data?.total_pages || 1) > Number(page || 1),
+    items,
+    hasMore: totalPages > 0 ? Number(page || 1) < totalPages : items.length >= 18,
   };
 }
 
-async function fetchCalendarDays() {
-  const data = await apiGetJson("/api/tv/calendar?tz=America/Bogota", {
+async function fetchCalendarDays(week = 0) {
+  const safeWeek = Math.max(0, Number(week) || 0);
+  const data = await apiGetJson(`/api/tv/calendar?week=${safeWeek}&tz=America/Bogota`, {
     referer: `${BASE_URL}/`,
     timeoutMs: 9000,
   });
   const days = Array.isArray(data?.days) ? data.days : [];
-  return days.slice(0, 7).map((d) => ({
-    date: String(d?.date || ""),
-    items: (Array.isArray(d?.episodes) ? d.episodes : []).slice(0, 10).map((ep) => {
-      const show = ep?.show || ep;
-      const item = mapToKinoItem(
-        {
-          ...show,
-          id: show?.id || ep?.tv_id || ep?.show_id,
-          name: show?.name || show?.title || ep?.show_name,
-          poster_path: show?.poster_path || ep?.poster_path,
-          media_type: "tv",
-          play_url: show?.play_url || ep?.play_url,
-        },
-        "series"
-      );
-      if (!item) return null;
-      const tag =
-        ep?.season_number && ep?.episode_number
-          ? `T${ep.season_number}·E${ep.episode_number}`
-          : "";
-      if (tag) item.badges = [tag];
-      return trimItemForState(item);
-    }).filter(Boolean),
-  })).filter((d) => d.items.length > 0);
+  const mappedDays = days
+    .slice(0, 7)
+    .map((d) => ({
+      date: String(d?.label || d?.date || ""),
+      items: (Array.isArray(d?.episodes) ? d.episodes : [])
+        .slice(0, 12)
+        .map((ep) => mapCalendarEpisodeToItem(ep, d?.date || ""))
+        .filter(Boolean)
+        .map(trimItemForState),
+    }))
+    .filter((d) => d.items.length > 0);
+
+  return {
+    days: mappedDays,
+    week: Number.isFinite(Number(data?.week)) ? Number(data.week) : safeWeek,
+    hasMore: Boolean(data?.has_more) && mappedDays.length > 0,
+  };
 }
 
 async function fetchDetailByArgs(args) {
@@ -158,10 +224,154 @@ async function fetchDetailByArgs(args) {
   const raw = await apiGetJson(endpoint, { referer: `${BASE_URL}/`, timeoutMs: 9000 });
   const mapped = mapToKinoItem({ ...raw, media_type: kind === "series" ? "tv" : "movie" }, kind);
   if (!mapped) return null;
+
+  const trimmed = trimItemForState(mapped);
+  if (args.season && args.episode && kind === "series") {
+    trimmed.calSeason = args.season;
+    trimmed.calEpisode = args.episode;
+    trimmed.badges = [`T${args.season}·E${args.episode}`];
+  }
   return {
-    ...trimItemForState(mapped),
+    ...trimmed,
     overview: String(raw?.overview || "").slice(0, 600),
     tmdbId: mapped.ids?.tmdb,
+  };
+}
+
+function buildFallbackDetailFromArgs(args) {
+  if (!args?.bbId) return null;
+  const kind = args.kind === "series" ? "series" : "movie";
+  const prefix = kind === "series" ? "s" : "m";
+  const title = args.title || PLUGIN_NAME;
+  const ref = encodeRef([
+    prefix,
+    args.bbId,
+    args.slug || "",
+    args.tmdb || "",
+    title.slice(0, 60),
+    args.year || "",
+  ]);
+  return {
+    id: `${prefix}-${args.bbId}`,
+    ref,
+    title,
+    kind,
+    ...(args.year ? { year: args.year } : {}),
+    ...(args.tmdb ? { tmdbId: args.tmdb, ids: { tmdb: args.tmdb } } : {}),
+    ...(args.season && args.episode ? { calSeason: args.season, calEpisode: args.episode } : {}),
+  };
+}
+
+function encodePlayArg(item) {
+  const decoded = decodeRef(item?.ref);
+  return encodeRef([
+    item?.kind === "series" ? "series" : "movie",
+    decoded?.bbId || String(item?.id || "").replace(/^[ms]-/, ""),
+    decoded?.slug || "",
+    item?.calSeason || decoded?.season || 1,
+    item?.calEpisode || decoded?.episode || 1,
+    item?.ids?.tmdb || item?.tmdbId || decoded?.tmdbId || "",
+    String(item?.title || "").slice(0, 60),
+    item?.id || "",
+    item?.ref || "",
+  ]);
+}
+
+function decodePlayArg(rawArg) {
+  if (!rawArg || typeof rawArg !== "string") return null;
+  const segs = rawArg.split("|");
+  const kind = segs[0] === "series" ? "series" : "movie";
+  const bbId = segs[1] || "";
+  const slug = segs[2] || "";
+  const season = Math.max(1, Number(segs[3]) || 1);
+  const episode = Math.max(1, Number(segs[4]) || 1);
+  const tmdbId = segs[5] ? Number(segs[5]) : undefined;
+  const title = segs[6] || PLUGIN_NAME;
+  const id = segs[7] || `${kind === "series" ? "s" : "m"}-${bbId || "0"}`;
+  const ref = segs.slice(8).join("|") || encodeRef([kind === "series" ? "s" : "m", bbId, slug, tmdbId || "", title, ""]);
+  return { kind, bbId, slug, season, episode, tmdbId, title, id, ref };
+}
+
+async function resolvePlayProbeInfo(rawArg) {
+  const parsed = decodePlayArg(rawArg);
+  if (!parsed) return null;
+
+  let slug = parsed.slug;
+  if (!slug && parsed.bbId) {
+    try {
+      const endpoint =
+        parsed.kind === "series"
+          ? `/api/tv/${encodeURIComponent(parsed.bbId)}`
+          : `/api/movie/${encodeURIComponent(parsed.bbId)}`;
+      const detail = await apiGetJson(endpoint, { referer: `${BASE_URL}/`, timeoutMs: 9000 });
+      slug = sanitizeSlug(detail?.play_url || detail?.url || "");
+    } catch {
+      // ignore fallback fetch issue
+    }
+  }
+
+  const playUrl = slug
+    ? parsed.kind === "series"
+      ? `${BASE_URL}/tv/play/${encodeURIComponent(slug)}/${parsed.season}/${parsed.episode}`
+      : `${BASE_URL}/movie/play/${encodeURIComponent(slug)}`
+    : "";
+
+  const goKind = parsed.kind === "movie" ? "play" : "title";
+  const safeRef =
+    slug && !decodeRef(parsed.ref)?.slug
+      ? encodeRef([
+          parsed.kind === "series" ? "s" : "m",
+          parsed.bbId,
+          slug,
+          parsed.tmdbId || "",
+          parsed.title,
+          "",
+        ])
+      : parsed.ref;
+
+  return {
+    ref: safeRef,
+    id: parsed.id,
+    kind: parsed.kind,
+    title: parsed.title,
+    slug,
+    playUrl,
+    goKind,
+  };
+}
+
+function buildVerificationDialog(pending, lang, retryNotice = false) {
+  const shortUrl = pending.playUrl ? pending.playUrl.replace(/^https:\/\//i, "") : "bingebang.sx";
+  const bodyEs = retryNotice
+    ? `El sitio sigue pidiendo verificación para «${pending.title}» (${shortUrl}).\n\nAbre de nuevo la ventana, espera a que termine de cargar el reproductor y luego toca «Listo» arriba.`
+    : `Para reproducir «${pending.title}», abre la página exacta del video (${shortUrl}) y completa la verificación de seguridad.\n\nCuando cargue el video, toca «Listo» arriba para guardar las cookies de esta y futuras reproducciones.`;
+  const bodyEn = retryNotice
+    ? `The site still requires verification for "${pending.title}" (${shortUrl}).\n\nOpen the window again, wait for the player page to finish loading, and then tap "Done" at the top.`
+    : `To play "${pending.title}", open the exact video page (${shortUrl}) and complete the security check.\n\nOnce the player loads, tap "Done" at the top to save cookies for this and future playbacks.`;
+
+  return {
+    title: pickText("Verificación de acceso", "Access verification", lang),
+    body: pickText(bodyEs, bodyEn, lang),
+    buttons: [
+      {
+        label: "Verificar video ahora",
+        labelEn: "Verify video now",
+        event: "verifyPendingPlay",
+        variant: "primary",
+      },
+      {
+        label: "Reproducir igual",
+        labelEn: "Try playback anyway",
+        event: "forcePendingPlay",
+        variant: "text",
+      },
+      {
+        label: "Cancelar",
+        labelEn: "Cancel",
+        event: "dismissPendingPlay",
+        variant: "text",
+      },
+    ],
   };
 }
 
@@ -211,14 +421,8 @@ function buildExploreBody({ data, loading, device, lang }) {
         icon: "play",
         autofocus: isTv,
         onPressed: {
-          go: {
-            title: {
-              ref: hero.ref,
-              kind: hero.kind,
-              id: hero.id,
-              title: hero.title,
-            },
-          },
+          event: "preparePlay",
+          arg: encodePlayArg(hero),
         },
       },
       {
@@ -288,7 +492,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       type: "titleGrid",
       key: "explore_search_grid",
       columns: isTv ? 5 : 3,
-      items: data.searchResults.slice(0, 15),
+      items: data.searchResults.slice(0, 15).map(toScreenCardItem),
     });
     nodes.push({ type: "Spacer", height: 16 });
   } else if (data.searchEmpty) {
@@ -311,10 +515,10 @@ function buildExploreBody({ data, loading, device, lang }) {
     nodes.push({
       type: "titleRail",
       key: "rail_4k",
-      title: "Estrenos en 4K",
-      titleEn: "4K Releases",
-      ref: "list:movie_4k",
-      items: m4k.slice(0, 12),
+      title: data.movies4kRef === "list:movie_4k" ? "Estrenos en 4K" : "Películas populares",
+      titleEn: data.movies4kRef === "list:movie_4k" ? "4K Releases" : "Popular Movies",
+      ref: data.movies4kRef || "discover:movie:popularity.desc",
+      items: m4k.slice(0, 12).map(toScreenCardItem),
     });
     nodes.push({ type: "Spacer", height: 16 });
   }
@@ -326,7 +530,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       title: "Películas en tendencia",
       titleEn: "Trending Movies",
       ref: "list:trending_movie_week",
-      items: movies.slice(0, 12),
+      items: movies.slice(0, 12).map(toScreenCardItem),
     });
     nodes.push({ type: "Spacer", height: 16 });
   }
@@ -338,7 +542,7 @@ function buildExploreBody({ data, loading, device, lang }) {
       title: "Series en tendencia",
       titleEn: "Trending Series",
       ref: "list:trending_tv_week",
-      items: tv.slice(0, 12),
+      items: tv.slice(0, 12).map(toScreenCardItem),
     });
   }
 
@@ -428,8 +632,8 @@ function buildCatalogBody({ data, loading, device, lang }) {
       icon: "filter_list",
       title: "Catálogo filtrable",
       titleEn: "Filterable catalog",
-      text: "Toca «Aplicar filtros» para consultar títulos por plataforma y género.",
-      textEn: "Tap «Apply filters» to query titles by platform and genre.",
+      text: "Toca «Explorar títulos» para consultar películas o series por plataforma y género.",
+      textEn: "Tap «Browse titles» to query titles by platform and genre.",
     });
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
@@ -442,19 +646,29 @@ function buildCatalogBody({ data, loading, device, lang }) {
     return nodes;
   }
 
-  nodes.push({
-    type: "titleGrid",
-    key: "catalog_grid",
-    columns: isTv ? 5 : 3,
-    items: items.slice(0, 18),
-  });
+  // Dividir en bloques de máximo 48 ítems para respetar el límite flat de Kino (60)
+  // y permitir que «Cargar más» muestre todos los resultados acumulados.
+  for (let start = 0; start < items.length; start += GRID_CHUNK_SIZE) {
+    const chunk = items.slice(start, start + GRID_CHUNK_SIZE).map(toScreenCardItem);
+    if (chunk.length === 0) continue;
+    nodes.push({
+      type: "titleGrid",
+      key: `catalog_grid_${Math.floor(start / GRID_CHUNK_SIZE)}`,
+      columns: isTv ? 5 : 3,
+      items: chunk,
+    });
+    if (start + GRID_CHUNK_SIZE < items.length) {
+      nodes.push({ type: "Spacer", height: 16 });
+    }
+  }
 
-  if (data.catalogHasMore) {
+  if (data.catalogHasMore && items.length < CATALOG_MAX_ITEMS) {
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
-      type: "TextButton",
-      labelText: "Cargar más",
-      labelTextEn: "Load more",
+      type: "ElevatedButton",
+      key: "catalog_load_more",
+      labelText: `Cargar más (${items.length})`,
+      labelTextEn: `Load more (${items.length})`,
       icon: "expand_more",
       onPressed: { event: "loadMoreCatalog" },
     });
@@ -495,19 +709,33 @@ function buildCalendarBody({ data, loading, device }) {
 
   for (let i = 0; i < days.length; i++) {
     const day = days[i];
+    const items = Array.isArray(day.items) ? day.items.slice(0, isTv ? 10 : 8).map(toScreenCardItem) : [];
+    if (!items.length) continue;
     nodes.push({
       type: "titleRail",
       key: `cal_day_${i}`,
       title: day.date || "Próximamente",
-      items: day.items.slice(0, isTv ? 10 : 8),
+      items,
     });
     if (i < days.length - 1) nodes.push({ type: "Spacer", height: 16 });
+  }
+
+  if (data.calendarHasMore && (Number(data.calendarWeek) || 0) < 2) {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "calendar_load_more",
+      labelText: "Cargar más episodios",
+      labelTextEn: "Load more episodes",
+      icon: "expand_more",
+      onPressed: { event: "loadMoreCalendar" },
+    });
   }
 
   return nodes;
 }
 
-function buildSettingsBody({ data, installed, lang }) {
+function buildSettingsBody({ data, installed }) {
   const hasCookie = Boolean(getStoredSessionCookie());
   const socialInstalled = installed?.[SOCIAL_REPO] === true;
 
@@ -529,10 +757,10 @@ function buildSettingsBody({ data, installed, lang }) {
           type: "Text",
           text: hasCookie
             ? "Sesión verificada guardada para reproducción directa."
-            : "Modo directo activo. Si usas VPN y el servidor pide verificación, abre la ventana visual abajo.",
+            : "Modo directo activo. Si pide verificación al reproducir o aquí, completa el paso y toca «Listo» arriba para guardar cookies.",
           textEn: hasCookie
             ? "Verified session saved for direct playback."
-            : "Direct mode active. If a VPN triggers verification, use the visual window below.",
+            : "Direct mode active. If verification is requested, complete the check and tap Done at the top to save cookies.",
           style: "p",
           color: hasCookie ? "success" : "muted",
         },
@@ -666,38 +894,38 @@ function buildDetailTree({ detail, routeArgs, device, lang, state }) {
       },
     });
   } else {
+    const playArg = encodePlayArg(detail);
+    const epTag =
+      detail.calSeason && detail.calEpisode
+        ? ` · T${detail.calSeason}·E${detail.calEpisode}`
+        : "";
+
     bodyChildren.push({
       type: "heroCard",
       key: "detail_hero",
       title: detail.title,
-      text: [detail.year, detail.rating ? `★ ${detail.rating}` : ""].filter(Boolean).join(" · ") || "BingeBang",
+      text: ([detail.year, detail.rating ? `★ ${detail.rating}` : ""].filter(Boolean).join(" · ") || "BingeBang") + epTag,
       ...(detail.backdrop || detail.poster ? { image: detail.backdrop || detail.poster } : {}),
       buttons: [
         {
           type: "ElevatedButton",
-          labelText: "Abrir título",
-          labelTextEn: "Open title",
+          labelText: detail.kind === "movie" ? "Reproducir" : "Ver episodios",
+          labelTextEn: detail.kind === "movie" ? "Play now" : "Watch episodes",
           icon: "play",
           autofocus: isTv,
           onPressed: {
-            go: {
-              title: {
-                ref: detail.ref,
-                kind: detail.kind,
-                id: detail.id,
-                title: detail.title,
-              },
-            },
+            event: "preparePlay",
+            arg: playArg,
           },
         },
         {
           type: "TextButton",
-          labelText: "Compartir",
-          labelTextEn: "Share",
-          icon: "share",
+          labelText: "Verificar video",
+          labelTextEn: "Verify video",
+          icon: "lock",
           onPressed: {
-            event: "openShare",
-            arg: encodeRef([detail.title, detail.kind, detail.tmdbId || ""]),
+            event: "promptVerifyPlay",
+            arg: playArg,
           },
         },
       ],
@@ -842,7 +1070,7 @@ export async function screen(ctx = {}) {
       try {
         detail = await fetchDetailByArgs(routeArgs);
       } catch {
-        detail = null;
+        detail = buildFallbackDetailFromArgs(routeArgs);
       }
     }
     return buildDetailTree({ detail, routeArgs, device, lang, state });
@@ -891,7 +1119,6 @@ export async function screenEvent(event = {}) {
   const arg = evObj?.arg ?? null;
   const value = evObj?.value;
   const lang = event?.lang || (typeof kino !== "undefined" ? kino.lang : "es-CO");
-  const device = event?.device || "phone";
   const installed = event?.installed || {};
   const state = event?.state && typeof event.state === "object" ? { ...event.state } : {};
   const routeName = event?.route?.name || "main";
@@ -900,10 +1127,25 @@ export async function screenEvent(event = {}) {
   if (name === "open") {
     if (routeName === "detail") {
       try {
-        const detail = await fetchDetailByArgs(routeArgs);
-        return { state: { ...state, detail, loaded: true } };
+        const detail = (await fetchDetailByArgs(routeArgs)) || buildFallbackDetailFromArgs(routeArgs);
+        return { state: { ...state, detail, pendingPlay: null, loaded: true } };
       } catch {
-        return { state: { ...state, loaded: true } };
+        return { state: { ...state, detail: buildFallbackDetailFromArgs(routeArgs), pendingPlay: null, loaded: true } };
+      }
+    }
+
+    if (routeName === "main" && (routeArgs.bbId || routeArgs.q)) {
+      let detail = null;
+      try {
+        detail = (await fetchDetailByArgs(routeArgs)) || buildFallbackDetailFromArgs(routeArgs);
+      } catch {
+        detail = buildFallbackDetailFromArgs(routeArgs);
+      }
+      if (detail) {
+        return {
+          state: { ...state, detail, pendingPlay: null, loaded: true },
+          route: { push: "detail", args: routeArgs },
+        };
       }
     }
 
@@ -931,6 +1173,194 @@ export async function screenEvent(event = {}) {
         },
       };
     }
+  }
+
+  if (name === "preparePlay" || name === "promptVerifyPlay") {
+    const info = await resolvePlayProbeInfo(typeof arg === "string" ? arg : "");
+    if (!info) {
+      return {
+        toast: {
+          text: pickText("No se pudo abrir la referencia de reproducción.", "Could not open playback reference.", lang),
+          role: "warning",
+        },
+      };
+    }
+
+    if (name === "promptVerifyPlay") {
+      if (!info.playUrl) {
+        return {
+          go: {
+            [info.goKind]: {
+              ref: info.ref,
+              kind: info.kind,
+              id: info.id,
+              title: info.title,
+            },
+          },
+        };
+      }
+      return {
+        state: { ...state, pendingPlay: info },
+        dialog: buildVerificationDialog(info, lang, false),
+      };
+    }
+
+    if (!info.playUrl) {
+      return {
+        go: {
+          [info.goKind]: {
+            ref: info.ref,
+            kind: info.kind,
+            id: info.id,
+            title: info.title,
+          },
+        },
+      };
+    }
+
+    try {
+      const playRes = await kino.fetch(info.playUrl, {
+        headers: buildHeaders({
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: `${BASE_URL}/`,
+        }),
+        timeoutMs: 10000,
+      });
+      const html = playRes.text();
+      if (isPlayResponseBlocked(playRes, html)) {
+        return {
+          state: { ...state, pendingPlay: info },
+          dialog: buildVerificationDialog(info, lang, false),
+        };
+      }
+      await ensurePlayerEnv(info.playUrl);
+    } catch {
+      // Si falla la comprobación previa, intentamos igualmente abrir o verificar si el sitio responde bloqueado
+      return {
+        state: { ...state, pendingPlay: info },
+        dialog: buildVerificationDialog(info, lang, false),
+      };
+    }
+
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [info.goKind]: {
+          ref: info.ref,
+          kind: info.kind,
+          id: info.id,
+          title: info.title,
+        },
+      },
+    };
+  }
+
+  if (name === "verifyPendingPlay") {
+    const pending = state.pendingPlay;
+    if (!pending || !pending.playUrl) {
+      return {
+        toast: {
+          text: pickText("No hay un video pendiente por verificar.", "No pending video to verify.", lang),
+          role: "info",
+        },
+      };
+    }
+
+    let outcome;
+    try {
+      outcome = await openVisualVerificationWindow({
+        url: pending.playUrl,
+        title: pending.title,
+      });
+    } catch (err) {
+      return {
+        toast: {
+          text:
+            err?.userMessage ||
+            pickText(
+              "La ventana visual no está disponible. Pega tu cookie en Ajustes.",
+              "Visual browser unavailable. Paste your cookie in Settings.",
+              lang
+            ),
+          role: "warning",
+        },
+      };
+    }
+
+    if (!outcome.ok) {
+      return {
+        state: { ...state, pendingPlay: null },
+        toast: {
+          text: pickText("Verificación cancelada.", "Verification cancelled.", lang),
+          role: "info",
+        },
+      };
+    }
+
+    let stillBlocked = false;
+    try {
+      const recheck = await kino.fetch(pending.playUrl, {
+        headers: buildHeaders({
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          Referer: `${BASE_URL}/`,
+        }),
+        timeoutMs: 10000,
+      });
+      const recheckHtml = recheck.text();
+      stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
+      if (!stillBlocked) {
+        await ensurePlayerEnv(pending.playUrl);
+      }
+    } catch {
+      stillBlocked = !outcome.saved;
+    }
+
+    if (stillBlocked) {
+      return {
+        state: { ...state, pendingPlay: pending },
+        dialog: buildVerificationDialog(pending, lang, true),
+      };
+    }
+
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [pending.goKind || "title"]: {
+          ref: pending.ref,
+          kind: pending.kind,
+          id: pending.id,
+          title: pending.title,
+        },
+      },
+      toast: {
+        text: pickText(
+          "Acceso verificado y cookies guardadas. Abriendo reproducción...",
+          "Access verified and cookies saved. Opening playback...",
+          lang
+        ),
+        role: "success",
+      },
+    };
+  }
+
+  if (name === "forcePendingPlay") {
+    const pending = state.pendingPlay;
+    if (!pending) return {};
+    return {
+      state: { ...state, pendingPlay: null },
+      go: {
+        [pending.goKind || "title"]: {
+          ref: pending.ref,
+          kind: pending.kind,
+          id: pending.id,
+          title: pending.title,
+        },
+      },
+    };
+  }
+
+  if (name === "dismissPendingPlay") {
+    return { state: { ...state, pendingPlay: null } };
   }
 
   if (name === "reload") {
@@ -976,7 +1406,10 @@ export async function screenEvent(event = {}) {
 
     if (dest === "calendar" && (!Array.isArray(next.calendarDays) || next.calendarDays.length === 0)) {
       try {
-        next.calendarDays = await fetchCalendarDays();
+        const cal = await fetchCalendarDays(0);
+        next.calendarDays = cal.days;
+        next.calendarWeek = cal.week;
+        next.calendarHasMore = cal.hasMore;
       } catch {
         next.calendarDays = [];
       }
@@ -1080,17 +1513,24 @@ export async function screenEvent(event = {}) {
         page: nextPage,
       });
       const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
-      const merged = [...existing, ...res.items].slice(0, 36);
+      const seenIds = new Set(existing.map((it) => it.id));
+      const added = res.items.filter((it) => it && !seenIds.has(it.id));
+      const merged = [...existing, ...added].slice(0, CATALOG_MAX_ITEMS);
       return {
         state: {
           ...state,
           catalogItems: merged,
           catalogPage: nextPage,
-          catalogHasMore: res.hasMore && merged.length < 36,
+          catalogHasMore: added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS,
         },
       };
     } catch {
-      return {};
+      return {
+        toast: {
+          text: pickText("No se pudieron cargar más títulos.", "Could not load more titles.", lang),
+          role: "warning",
+        },
+      };
     }
   }
 
@@ -1105,12 +1545,44 @@ export async function screenEvent(event = {}) {
 
   if (name === "loadCalendar") {
     try {
-      const days = await fetchCalendarDays();
-      return { state: { ...state, nav: "calendar", calendarDays: days } };
+      const cal = await fetchCalendarDays(0);
+      return {
+        state: {
+          ...state,
+          nav: "calendar",
+          calendarDays: cal.days,
+          calendarWeek: cal.week,
+          calendarHasMore: cal.hasMore,
+        },
+      };
     } catch {
       return {
         toast: {
           text: pickText("No se pudo cargar el calendario.", "Could not load calendar.", lang),
+          role: "warning",
+        },
+      };
+    }
+  }
+
+  if (name === "loadMoreCalendar") {
+    const nextWeek = (Number(state.calendarWeek) || 0) + 1;
+    try {
+      const cal = await fetchCalendarDays(nextWeek);
+      const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
+      const merged = [...existing, ...cal.days].slice(0, 21);
+      return {
+        state: {
+          ...state,
+          calendarDays: merged,
+          calendarWeek: cal.week,
+          calendarHasMore: cal.hasMore && nextWeek < 2,
+        },
+      };
+    } catch {
+      return {
+        toast: {
+          text: pickText("No se pudieron cargar más episodios.", "Could not load more episodes.", lang),
           role: "warning",
         },
       };
