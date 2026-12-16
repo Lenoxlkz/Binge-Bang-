@@ -5,10 +5,12 @@ import {
   STORAGE_SEARCH_TOKEN_KEY,
   STORAGE_SESSION_COOKIE_KEY,
   STORAGE_SESSION_UA_KEY,
+  STORAGE_VERIFIED_PAGE_KEY,
 } from "./constants.js";
 import { extractSearchTokenFromHtml } from "./mappers.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const VERIFIED_PAGE_TTL_MS = 3 * 60 * 1000;
 
 function acceptLanguageHeader() {
   const lang = typeof kino !== "undefined" && kino.lang ? String(kino.lang) : "es-CO";
@@ -86,10 +88,80 @@ export function getEffectiveUserAgent() {
   return getStoredSessionUserAgent() || DEFAULT_UA;
 }
 
-export function saveVisualBrowserSession(vbRes) {
-  if (!vbRes || vbRes.status !== "done") return { saved: false, names: [] };
+export function extractSetCookiePairs(setCookieHeader) {
+  if (!setCookieHeader) return {};
+  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [String(setCookieHeader)];
+  const out = {};
+  const attrNames = new Set([
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "secure",
+    "httponly",
+    "priority",
+    "partitioned",
+  ]);
+  for (const rawLine of list) {
+    const segments = String(rawLine || "").split(/,(?=\s*[A-Za-z0-9._~-]+=)/);
+    for (const seg of segments) {
+      const firstPart = seg.split(";")[0]?.trim() || "";
+      const eq = firstPart.indexOf("=");
+      if (eq <= 0) continue;
+      const name = firstPart.slice(0, eq).trim();
+      const val = firstPart.slice(eq + 1).trim();
+      if (name && val && !attrNames.has(name.toLowerCase())) {
+        out[name] = val;
+      }
+    }
+  }
+  return out;
+}
+
+export function mergeSetCookiesFromResponse(res) {
+  try {
+    const raw = res?.headers && (res.headers["set-cookie"] || res.headers["Set-Cookie"]);
+    if (!raw) return false;
+    const parsed = extractSetCookiePairs(raw);
+    const names = Object.keys(parsed);
+    if (!names.length) return false;
+    const merged = mergeCookieHeaders(getStoredSessionCookie(), parsed);
+    if (merged) {
+      kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
+      return true;
+    }
+  } catch {
+    // ignore set-cookie merge failures
+  }
+  return false;
+}
+
+function clearInternalCookieJar() {
+  try {
+    if (typeof kino.cookies?.clear === "function") {
+      kino.cookies.clear();
+    }
+  } catch {
+    // ignore jar clear errors
+  }
+}
+
+export function saveVisualBrowserSession(vbRes, opts = {}) {
+  if (!vbRes || vbRes.status !== "done") {
+    return { saved: false, names: [], hasClearance: false };
+  }
   const cookiesObj = vbRes.cookies && typeof vbRes.cookies === "object" ? vbRes.cookies : {};
-  const savedNames = Object.keys(cookiesObj).filter((k) => typeof cookiesObj[k] === "string" && cookiesObj[k].trim());
+  const cleanCookies = {};
+  for (const [k, v] of Object.entries(cookiesObj)) {
+    const name = String(k || "").trim();
+    const val = typeof v === "string" ? v.trim() : "";
+    if (name && val) {
+      cleanCookies[name] = val;
+    }
+  }
+  const savedNames = Object.keys(cleanCookies);
+  const hasClearance = Boolean(cleanCookies.cf_clearance || cleanCookies.bb_session);
 
   let existingStorage = "";
   try {
@@ -97,7 +169,7 @@ export function saveVisualBrowserSession(vbRes) {
   } catch {
     existingStorage = "";
   }
-  const merged = mergeCookieHeaders(existingStorage, cookiesObj);
+  const merged = mergeCookieHeaders(existingStorage, cleanCookies);
   if (merged) {
     try {
       kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
@@ -112,7 +184,42 @@ export function saveVisualBrowserSession(vbRes) {
       // ignore UA storage failure
     }
   }
-  return { saved: savedNames.length > 0 || Boolean(merged), names: savedNames };
+  if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 200) {
+    try {
+      const pageUrl = String(vbRes.finalUrl || opts.targetUrl || "");
+      kino.storage.set(
+        STORAGE_VERIFIED_PAGE_KEY,
+        {
+          url: pageUrl,
+          html: vbRes.html.slice(0, 90000),
+        },
+        { ttlMs: VERIFIED_PAGE_TTL_MS }
+      );
+    } catch {
+      // ignore optional verified page cache
+    }
+  }
+  clearInternalCookieJar();
+  return {
+    saved: savedNames.length > 0 || Boolean(merged),
+    names: savedNames,
+    hasClearance,
+  };
+}
+
+export function getVerifiedPlayHtml(targetUrl) {
+  try {
+    const cached = kino.storage.get(STORAGE_VERIFIED_PAGE_KEY);
+    if (!cached || typeof cached.html !== "string" || !cached.html) return "";
+    if (!targetUrl || !cached.url) return cached.html;
+    const strip = (u) => String(u).split("?")[0].replace(/\/+$/, "");
+    if (strip(cached.url) === strip(targetUrl) || strip(cached.url).endsWith(strip(targetUrl).replace(BASE_URL, ""))) {
+      return cached.html;
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return "";
 }
 
 export function clearStoredSession() {
@@ -120,16 +227,29 @@ export function clearStoredSession() {
     kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
     kino.storage.delete(STORAGE_SESSION_UA_KEY);
     kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
+    kino.storage.delete(STORAGE_VERIFIED_PAGE_KEY);
   } catch {
     // ignore
   }
+  clearInternalCookieJar();
 }
 
 export function buildHeaders(extra = {}) {
   const cookie = getStoredSessionCookie();
+  const ua = getEffectiveUserAgent();
+  const chromeMatch = /Chrome\/(\d+)/i.exec(ua);
+  const chromeMajor = chromeMatch ? chromeMatch[1] : "";
+  const isMobile = /Mobile/i.test(ua);
   const headers = {
-    "User-Agent": getEffectiveUserAgent(),
+    "User-Agent": ua,
     "Accept-Language": acceptLanguageHeader(),
+    ...(chromeMajor
+      ? {
+          "Sec-CH-UA": `"Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}", "Not=A?Brand";v="24"`,
+          "Sec-CH-UA-Mobile": isMobile ? "?1" : "?0",
+          "Sec-CH-UA-Platform": '"Android"',
+        }
+      : {}),
     ...extra,
   };
   if (cookie && !headers.Cookie) {
@@ -148,12 +268,14 @@ export async function getSearchToken(forceRefresh = false) {
   }
   const url = `${BASE_URL}/help`;
   const res = await kino.fetch(url, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "text/html,application/xhtml+xml",
       Referer: `${BASE_URL}/`,
     }),
     timeoutMs: 10000,
   });
+  mergeSetCookiesFromResponse(res);
   if (!res.ok) {
     if (res.status === 429) {
       throw kino.error("rate_limited", "help 429");
@@ -183,11 +305,13 @@ export async function apiGetJson(path, { isSearch = false, referer = `${BASE_URL
     headers["X-BB-Search"] = token;
   }
 
-  let res = await kino.fetch(fullUrl, { headers, timeoutMs });
+  let res = await kino.fetch(fullUrl, { cookies: false, headers, timeoutMs });
+  mergeSetCookiesFromResponse(res);
   if (isSearch && res.status === 403) {
     const freshToken = await getSearchToken(true);
     headers = { ...headers, "X-BB-Search": freshToken };
-    res = await kino.fetch(fullUrl, { headers, timeoutMs });
+    res = await kino.fetch(fullUrl, { cookies: false, headers, timeoutMs });
+    mergeSetCookiesFromResponse(res);
   }
 
   if (res.status === 429) {
@@ -212,6 +336,7 @@ export async function ensurePlayerEnv(refererUrl) {
   try {
     const res = await kino.fetch(`${BASE_URL}/api/player/env`, {
       method: "POST",
+      cookies: false,
       headers: buildHeaders({
         "Content-Type": "application/json",
         Accept: "*/*",
@@ -221,14 +346,7 @@ export async function ensurePlayerEnv(refererUrl) {
       body: JSON.stringify({ k: "b" }),
       timeoutMs: 8000,
     });
-    const setCookie = res.headers && (res.headers["set-cookie"] || res.headers["Set-Cookie"]);
-    if (typeof setCookie === "string") {
-      const m = /bb_session=([^;\s]+)/i.exec(setCookie);
-      if (m && m[1]) {
-        const merged = mergeCookieHeaders(getStoredSessionCookie(), `bb_session=${m[1]}`);
-        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
-      }
-    }
+    mergeSetCookiesFromResponse(res);
     return res.ok;
   } catch {
     return false;

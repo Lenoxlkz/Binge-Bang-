@@ -8,6 +8,7 @@ import {
   getStoredSessionCookie,
   saveVisualBrowserSession,
 } from "./client.js";
+import { detectTurnstileGate } from "./mappers.js";
 
 export async function openVisualVerificationWindow({ url, title } = {}) {
   const canVisual =
@@ -32,6 +33,7 @@ export async function openVisualVerificationWindow({ url, title } = {}) {
     title: String(title || "BingeBang").slice(0, 60),
     collect: {
       cookies: VISUAL_COOKIE_NAMES,
+      html: true,
       finalUrl: true,
     },
     userAgent: "browser",
@@ -39,11 +41,33 @@ export async function openVisualVerificationWindow({ url, title } = {}) {
   });
 
   if (res?.status === "done") {
-    const { saved, names } = saveVisualBrowserSession(res);
-    return { ok: true, status: "done", saved, names, finalUrl: res.finalUrl || targetUrl };
+    const html = typeof res.html === "string" ? res.html : "";
+    const pageStillBlocked = Boolean(html && detectTurnstileGate(html, 200, {}));
+    const { saved, names, hasClearance } = saveVisualBrowserSession(res, {
+      targetUrl,
+      pageStillBlocked,
+    });
+    return {
+      ok: true,
+      status: "done",
+      saved,
+      names,
+      hasClearance,
+      pageStillBlocked,
+      html: pageStillBlocked ? "" : html,
+      finalUrl: res.finalUrl || targetUrl,
+    };
   }
 
-  return { ok: false, status: res?.status || "closed", saved: false, names: [] };
+  return {
+    ok: false,
+    status: res?.status || "closed",
+    saved: false,
+    names: [],
+    hasClearance: false,
+    pageStillBlocked: false,
+    html: "",
+  };
 }
 
 export async function validateSettings(draft) {

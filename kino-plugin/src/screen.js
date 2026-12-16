@@ -12,10 +12,13 @@ import {
   buildHeaders,
   ensurePlayerEnv,
   getStoredSessionCookie,
+  mergeSetCookiesFromResponse,
 } from "./client.js";
 import {
   decodeRef,
   encodeRef,
+  extractIframeUrlFromText,
+  extractPlayableUrlFromText,
   isPlayResponseBlocked,
   mapCalendarEpisodeToItem,
   mapToKinoItem,
@@ -34,6 +37,7 @@ const SCREEN_CACHE_KEY = "bb_screen_home_cache_v2";
 const CATALOG_PAGE_LIMIT = 48;
 const CATALOG_MAX_ITEMS = 120;
 const GRID_CHUNK_SIZE = 48;
+const MAX_CALENDAR_WEEK = 6;
 
 function trimItemForState(item) {
   if (!item || typeof item !== "object") return null;
@@ -186,20 +190,27 @@ async function fetchCalendarDays(week = 0) {
   const days = Array.isArray(data?.days) ? data.days : [];
   const mappedDays = days
     .slice(0, 7)
-    .map((d) => ({
-      date: String(d?.label || d?.date || ""),
-      items: (Array.isArray(d?.episodes) ? d.episodes : [])
-        .slice(0, 12)
-        .map((ep) => mapCalendarEpisodeToItem(ep, d?.date || ""))
-        .filter(Boolean)
-        .map(trimItemForState),
-    }))
+    .map((d) => {
+      const label = String(d?.label || "").trim();
+      const sub = String(d?.sub || "").trim();
+      const isoDate = String(d?.date || "").trim();
+      const titleDate = label && sub ? `${label} · ${sub}` : label || isoDate;
+      return {
+        isoDate: isoDate || titleDate,
+        date: titleDate,
+        items: (Array.isArray(d?.episodes) ? d.episodes : [])
+          .slice(0, 12)
+          .map((ep) => mapCalendarEpisodeToItem(ep, isoDate || titleDate))
+          .filter(Boolean)
+          .map(trimItemForState),
+      };
+    })
     .filter((d) => d.items.length > 0);
 
   return {
     days: mappedDays,
     week: Number.isFinite(Number(data?.week)) ? Number(data.week) : safeWeek,
-    hasMore: Boolean(data?.has_more) && mappedDays.length > 0,
+    hasMore: Boolean(data?.has_more) && mappedDays.length > 0 && safeWeek < MAX_CALENDAR_WEEK,
   };
 }
 
@@ -672,6 +683,25 @@ function buildCatalogBody({ data, loading, device, lang }) {
       icon: "expand_more",
       onPressed: { event: "loadMoreCatalog" },
     });
+  } else if (items.length > 0) {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "MaterialBanner",
+      key: "catalog_end_banner",
+      role: "info",
+      text: "No hay más que mostrar.",
+      textEn: "No more to show.",
+    });
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "catalog_load_more_done",
+      enabled: false,
+      labelText: "No hay más que mostrar",
+      labelTextEn: "No more to show",
+      icon: "check",
+      onPressed: { event: "loadMoreCatalog" },
+    });
   }
 
   return nodes;
@@ -720,7 +750,8 @@ function buildCalendarBody({ data, loading, device }) {
     if (i < days.length - 1) nodes.push({ type: "Spacer", height: 16 });
   }
 
-  if (data.calendarHasMore && (Number(data.calendarWeek) || 0) < 2) {
+  const canLoadMoreCalendar = data.calendarHasMore !== false && (Number(data.calendarWeek) || 0) < MAX_CALENDAR_WEEK;
+  if (canLoadMoreCalendar) {
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
       type: "ElevatedButton",
@@ -728,6 +759,25 @@ function buildCalendarBody({ data, loading, device }) {
       labelText: "Cargar más episodios",
       labelTextEn: "Load more episodes",
       icon: "expand_more",
+      onPressed: { event: "loadMoreCalendar" },
+    });
+  } else {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "MaterialBanner",
+      key: "calendar_end_banner",
+      role: "info",
+      text: "No hay más que mostrar.",
+      textEn: "No more to show.",
+    });
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "calendar_load_more_done",
+      enabled: false,
+      labelText: "No hay más que mostrar",
+      labelTextEn: "No more to show",
+      icon: "check",
       onPressed: { event: "loadMoreCalendar" },
     });
   }
@@ -1220,12 +1270,14 @@ export async function screenEvent(event = {}) {
 
     try {
       const playRes = await kino.fetch(info.playUrl, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           Referer: `${BASE_URL}/`,
         }),
         timeoutMs: 10000,
       });
+      mergeSetCookiesFromResponse(playRes);
       const html = playRes.text();
       if (isPlayResponseBlocked(playRes, html)) {
         return {
@@ -1235,7 +1287,7 @@ export async function screenEvent(event = {}) {
       }
       await ensurePlayerEnv(info.playUrl);
     } catch {
-      // Si falla la comprobación previa, intentamos igualmente abrir o verificar si el sitio responde bloqueado
+      // Si falla la comprobación previa, ofrecemos verificar acceso en la página exacta del video
       return {
         state: { ...state, pendingPlay: info },
         dialog: buildVerificationDialog(info, lang, false),
@@ -1297,22 +1349,39 @@ export async function screenEvent(event = {}) {
       };
     }
 
+    if (outcome.pageStillBlocked && !outcome.hasClearance) {
+      return {
+        state: { ...state, pendingPlay: pending },
+        dialog: buildVerificationDialog(pending, lang, true),
+      };
+    }
+
     let stillBlocked = false;
     try {
       const recheck = await kino.fetch(pending.playUrl, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           Referer: `${BASE_URL}/`,
         }),
         timeoutMs: 10000,
       });
+      mergeSetCookiesFromResponse(recheck);
       const recheckHtml = recheck.text();
       stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
       if (!stillBlocked) {
         await ensurePlayerEnv(pending.playUrl);
+      } else if (
+        outcome.saved &&
+        outcome.hasClearance &&
+        !outcome.pageStillBlocked &&
+        (extractPlayableUrlFromText(outcome.html) || extractIframeUrlFromText(outcome.html))
+      ) {
+        // La página ya capturada dentro de la ventana visual contiene un stream o iframe directo
+        stillBlocked = false;
       }
     } catch {
-      stillBlocked = !outcome.saved;
+      stillBlocked = !outcome.hasClearance;
     }
 
     if (stillBlocked) {
@@ -1503,6 +1572,16 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "loadMoreCatalog") {
+    const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
+    if (state.catalogHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
+      return {
+        state: { ...state, catalogHasMore: false },
+        toast: {
+          text: pickText("No hay más que mostrar.", "No more to show.", lang),
+          role: "info",
+        },
+      };
+    }
     const nextPage = (Number(state.catalogPage) || 1) + 1;
     try {
       const res = await fetchCatalogResults({
@@ -1512,17 +1591,25 @@ export async function screenEvent(event = {}) {
         provider: state.catProvider || "",
         page: nextPage,
       });
-      const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
       const seenIds = new Set(existing.map((it) => it.id));
       const added = res.items.filter((it) => it && !seenIds.has(it.id));
       const merged = [...existing, ...added].slice(0, CATALOG_MAX_ITEMS);
+      const catalogHasMore = added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS;
       return {
         state: {
           ...state,
           catalogItems: merged,
           catalogPage: nextPage,
-          catalogHasMore: added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS,
+          catalogHasMore,
         },
+        ...(!catalogHasMore
+          ? {
+              toast: {
+                text: pickText("No hay más que mostrar.", "No more to show.", lang),
+                role: "info",
+              },
+            }
+          : {}),
       };
     } catch {
       return {
@@ -1566,24 +1653,65 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "loadMoreCalendar") {
-    const nextWeek = (Number(state.calendarWeek) || 0) + 1;
+    const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
+    const currentWeek = Number(state.calendarWeek) || 0;
+    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK) {
+      return {
+        state: { ...state, calendarHasMore: false },
+        toast: {
+          text: pickText("No hay más que mostrar.", "No more to show.", lang),
+          role: "info",
+        },
+      };
+    }
+    const nextWeek = currentWeek + 1;
     try {
       const cal = await fetchCalendarDays(nextWeek);
-      const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
-      const merged = [...existing, ...cal.days].slice(0, 21);
+      const seenDates = new Set(existing.map((d) => String(d?.isoDate || d?.date || "").trim()).filter(Boolean));
+      const addedDays = cal.days.filter((d) => {
+        const key = String(d?.isoDate || d?.date || "").trim();
+        if (key && seenDates.has(key)) return false;
+        if (key) seenDates.add(key);
+        return Array.isArray(d?.items) && d.items.length > 0;
+      });
+      const merged = [...existing, ...addedDays].slice(0, 35);
+      const calendarHasMore =
+        addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK;
       return {
         state: {
           ...state,
           calendarDays: merged,
           calendarWeek: cal.week,
-          calendarHasMore: cal.hasMore && nextWeek < 2,
+          calendarHasMore,
         },
+        ...(!calendarHasMore
+          ? {
+              toast: {
+                text: pickText("No hay más que mostrar.", "No more to show.", lang),
+                role: "info",
+              },
+            }
+          : {}),
       };
-    } catch {
+    } catch (err) {
+      if (err?.code === "not_found") {
+        return {
+          state: { ...state, calendarHasMore: false },
+          toast: {
+            text: pickText("No hay más que mostrar.", "No more to show.", lang),
+            role: "info",
+          },
+        };
+      }
       return {
+        state: { ...state, calendarHasMore: false },
         toast: {
-          text: pickText("No se pudieron cargar más episodios.", "Could not load more episodes.", lang),
-          role: "warning",
+          text: pickText(
+            "No hay más que mostrar por el momento.",
+            "No more to show right now.",
+            lang
+          ),
+          role: "info",
         },
       };
     }

@@ -11,7 +11,23 @@ var DEFAULT_UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, lik
 var STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 var STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
 var STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
-var VISUAL_COOKIE_NAMES = ["cf_clearance", "bb_session", "__cf_bm"];
+var STORAGE_VERIFIED_PAGE_KEY = "bb_verified_play_page_v1";
+var VISUAL_COOKIE_NAMES = [
+  "cf_clearance",
+  "__cf_bm",
+  "_cfuvid",
+  "cf_chl_rc_i",
+  "cf_chl_rc_ni",
+  "cf_chl_rc_m",
+  "bb_session",
+  "bb_gate",
+  "bb_player",
+  "bb_token",
+  "bb_csrf",
+  "bb_tz",
+  "session",
+  "connect.sid"
+];
 var GENRES = [
   { id: 28, es: "Acción", en: "Action", kino: "accion" },
   { id: 12, es: "Aventura", en: "Adventure", kino: "accion" },
@@ -289,9 +305,10 @@ function extractTicketFromHtml(html) {
   const patterns = [
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
-    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{20,512})["']/i,
-    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{20,512})["']/i,
-    /data-ticket=["']([A-Za-z0-9._~-]{20,512})["']/i
+    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /data-ticket=["']([A-Za-z0-9._~-]{16,512})["']/i
   ];
   for (const re of patterns) {
     const m = re.exec(html);
@@ -352,6 +369,7 @@ function extractIframeUrlFromText(text) {
 
 // src/client.js
 var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+var VERIFIED_PAGE_TTL_MS = 3 * 60 * 1e3;
 function acceptLanguageHeader() {
   const lang = typeof kino !== "undefined" && kino.lang ? String(kino.lang) : "es-CO";
   return lang.toLowerCase().startsWith("en") ? "en-US,en;q=0.9,es;q=0.7" : "es-CO,es-419;q=0.9,es;q=0.8,en;q=0.6";
@@ -419,17 +437,82 @@ function getStoredSessionUserAgent() {
 function getEffectiveUserAgent() {
   return getStoredSessionUserAgent() || DEFAULT_UA;
 }
-function saveVisualBrowserSession(vbRes) {
-  if (!vbRes || vbRes.status !== "done") return { saved: false, names: [] };
+function extractSetCookiePairs(setCookieHeader) {
+  if (!setCookieHeader) return {};
+  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [String(setCookieHeader)];
+  const out = {};
+  const attrNames = /* @__PURE__ */ new Set([
+    "path",
+    "domain",
+    "expires",
+    "max-age",
+    "samesite",
+    "secure",
+    "httponly",
+    "priority",
+    "partitioned"
+  ]);
+  for (const rawLine of list) {
+    const segments = String(rawLine || "").split(/,(?=\s*[A-Za-z0-9._~-]+=)/);
+    for (const seg of segments) {
+      const firstPart = seg.split(";")[0]?.trim() || "";
+      const eq = firstPart.indexOf("=");
+      if (eq <= 0) continue;
+      const name = firstPart.slice(0, eq).trim();
+      const val = firstPart.slice(eq + 1).trim();
+      if (name && val && !attrNames.has(name.toLowerCase())) {
+        out[name] = val;
+      }
+    }
+  }
+  return out;
+}
+function mergeSetCookiesFromResponse(res) {
+  try {
+    const raw = res?.headers && (res.headers["set-cookie"] || res.headers["Set-Cookie"]);
+    if (!raw) return false;
+    const parsed = extractSetCookiePairs(raw);
+    const names = Object.keys(parsed);
+    if (!names.length) return false;
+    const merged = mergeCookieHeaders(getStoredSessionCookie(), parsed);
+    if (merged) {
+      kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
+      return true;
+    }
+  } catch {
+  }
+  return false;
+}
+function clearInternalCookieJar() {
+  try {
+    if (typeof kino.cookies?.clear === "function") {
+      kino.cookies.clear();
+    }
+  } catch {
+  }
+}
+function saveVisualBrowserSession(vbRes, opts = {}) {
+  if (!vbRes || vbRes.status !== "done") {
+    return { saved: false, names: [], hasClearance: false };
+  }
   const cookiesObj = vbRes.cookies && typeof vbRes.cookies === "object" ? vbRes.cookies : {};
-  const savedNames = Object.keys(cookiesObj).filter((k) => typeof cookiesObj[k] === "string" && cookiesObj[k].trim());
+  const cleanCookies = {};
+  for (const [k, v] of Object.entries(cookiesObj)) {
+    const name = String(k || "").trim();
+    const val = typeof v === "string" ? v.trim() : "";
+    if (name && val) {
+      cleanCookies[name] = val;
+    }
+  }
+  const savedNames = Object.keys(cleanCookies);
+  const hasClearance = Boolean(cleanCookies.cf_clearance || cleanCookies.bb_session);
   let existingStorage = "";
   try {
     existingStorage = String(kino.storage.get(STORAGE_SESSION_COOKIE_KEY) || "").trim();
   } catch {
     existingStorage = "";
   }
-  const merged = mergeCookieHeaders(existingStorage, cookiesObj);
+  const merged = mergeCookieHeaders(existingStorage, cleanCookies);
   if (merged) {
     try {
       kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
@@ -442,21 +525,64 @@ function saveVisualBrowserSession(vbRes) {
     } catch {
     }
   }
-  return { saved: savedNames.length > 0 || Boolean(merged), names: savedNames };
+  if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 200) {
+    try {
+      const pageUrl = String(vbRes.finalUrl || opts.targetUrl || "");
+      kino.storage.set(
+        STORAGE_VERIFIED_PAGE_KEY,
+        {
+          url: pageUrl,
+          html: vbRes.html.slice(0, 9e4)
+        },
+        { ttlMs: VERIFIED_PAGE_TTL_MS }
+      );
+    } catch {
+    }
+  }
+  clearInternalCookieJar();
+  return {
+    saved: savedNames.length > 0 || Boolean(merged),
+    names: savedNames,
+    hasClearance
+  };
+}
+function getVerifiedPlayHtml(targetUrl) {
+  try {
+    const cached = kino.storage.get(STORAGE_VERIFIED_PAGE_KEY);
+    if (!cached || typeof cached.html !== "string" || !cached.html) return "";
+    if (!targetUrl || !cached.url) return cached.html;
+    const strip = (u) => String(u).split("?")[0].replace(/\/+$/, "");
+    if (strip(cached.url) === strip(targetUrl) || strip(cached.url).endsWith(strip(targetUrl).replace(BASE_URL, ""))) {
+      return cached.html;
+    }
+  } catch {
+  }
+  return "";
 }
 function clearStoredSession() {
   try {
     kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
     kino.storage.delete(STORAGE_SESSION_UA_KEY);
     kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
+    kino.storage.delete(STORAGE_VERIFIED_PAGE_KEY);
   } catch {
   }
+  clearInternalCookieJar();
 }
 function buildHeaders(extra = {}) {
   const cookie = getStoredSessionCookie();
+  const ua = getEffectiveUserAgent();
+  const chromeMatch = /Chrome\/(\d+)/i.exec(ua);
+  const chromeMajor = chromeMatch ? chromeMatch[1] : "";
+  const isMobile = /Mobile/i.test(ua);
   const headers = {
-    "User-Agent": getEffectiveUserAgent(),
+    "User-Agent": ua,
     "Accept-Language": acceptLanguageHeader(),
+    ...chromeMajor ? {
+      "Sec-CH-UA": `"Chromium";v="${chromeMajor}", "Google Chrome";v="${chromeMajor}", "Not=A?Brand";v="24"`,
+      "Sec-CH-UA-Mobile": isMobile ? "?1" : "?0",
+      "Sec-CH-UA-Platform": '"Android"'
+    } : {},
     ...extra
   };
   if (cookie && !headers.Cookie) {
@@ -474,12 +600,14 @@ async function getSearchToken(forceRefresh = false) {
   }
   const url = `${BASE_URL}/help`;
   const res = await kino.fetch(url, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "text/html,application/xhtml+xml",
       Referer: `${BASE_URL}/`
     }),
     timeoutMs: 1e4
   });
+  mergeSetCookiesFromResponse(res);
   if (!res.ok) {
     if (res.status === 429) {
       throw kino.error("rate_limited", "help 429");
@@ -505,11 +633,13 @@ async function apiGetJson(path, { isSearch = false, referer = `${BASE_URL}/`, ti
     const token = await getSearchToken(false);
     headers["X-BB-Search"] = token;
   }
-  let res = await kino.fetch(fullUrl, { headers, timeoutMs });
+  let res = await kino.fetch(fullUrl, { cookies: false, headers, timeoutMs });
+  mergeSetCookiesFromResponse(res);
   if (isSearch && res.status === 403) {
     const freshToken = await getSearchToken(true);
     headers = { ...headers, "X-BB-Search": freshToken };
-    res = await kino.fetch(fullUrl, { headers, timeoutMs });
+    res = await kino.fetch(fullUrl, { cookies: false, headers, timeoutMs });
+    mergeSetCookiesFromResponse(res);
   }
   if (res.status === 429) {
     throw kino.error("rate_limited", `429 ${path}`);
@@ -531,6 +661,7 @@ async function ensurePlayerEnv(refererUrl) {
   try {
     const res = await kino.fetch(`${BASE_URL}/api/player/env`, {
       method: "POST",
+      cookies: false,
       headers: buildHeaders({
         "Content-Type": "application/json",
         Accept: "*/*",
@@ -540,14 +671,7 @@ async function ensurePlayerEnv(refererUrl) {
       body: JSON.stringify({ k: "b" }),
       timeoutMs: 8e3
     });
-    const setCookie = res.headers && (res.headers["set-cookie"] || res.headers["Set-Cookie"]);
-    if (typeof setCookie === "string") {
-      const m = /bb_session=([^;\s]+)/i.exec(setCookie);
-      if (m && m[1]) {
-        const merged = mergeCookieHeaders(getStoredSessionCookie(), `bb_session=${m[1]}`);
-        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
-      }
-    }
+    mergeSetCookiesFromResponse(res);
     return res.ok;
   } catch {
     return false;
@@ -984,26 +1108,55 @@ async function episodes(ref) {
   }
   return { series, episodes: episodesOut };
 }
+async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false } = {}) {
+  if (typeof kino.browser?.capture !== "function") return null;
+  const headers = {
+    Referer: refererUrl || `${BASE_URL}/`,
+    "User-Agent": streamUa || getEffectiveUserAgent()
+  };
+  if (targetUrl.startsWith(BASE_URL)) {
+    const cookie = getStoredSessionCookie();
+    if (cookie) headers.Cookie = cookie;
+  }
+  const captureOpts = {
+    url: targetUrl,
+    headers,
+    match: "\\.(m3u8|mp4)(\\?|$)",
+    timeoutMs: 2e4
+  };
+  if (withCookieWait && kino.browser.captureAll === true) {
+    captureOpts.captureAll = true;
+    captureOpts.waitForCookie = "cf_clearance";
+  }
+  return kino.browser.capture(captureOpts);
+}
 async function resolveLazyServerRef(decoded) {
   const referer = decoded.mediaKind === "series" ? `${BASE_URL}/tv/play/${decoded.slug}/${decoded.season}/${decoded.episode}` : `${BASE_URL}/movie/play/${decoded.slug}`;
   const pageRes = await kino.fetch(referer, {
+    cookies: false,
     headers: buildHeaders({ Accept: "text/html,application/xhtml+xml", Referer: `${BASE_URL}/` }),
     timeoutMs: 12e3
   });
-  const html = pageRes.text();
+  mergeSetCookiesFromResponse(pageRes);
+  let html = pageRes.text();
   if (isPlayResponseBlocked(pageRes, html)) {
-    throw kino.error("auth_required", "turnstile_gate", {
-      userMessage: pickText(
-        "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
-        "Access verification requested. Start playback from BingeBang to verify this video."
-      )
-    });
+    const cachedHtml = getVerifiedPlayHtml(referer);
+    if (!cachedHtml) {
+      throw kino.error("auth_required", "turnstile_gate", {
+        userMessage: pickText(
+          "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
+          "Access verification requested. Start playback from BingeBang to verify this video."
+        )
+      });
+    }
+    html = cachedHtml;
   }
   const ticket = extractTicketFromHtml(html);
   await ensurePlayerEnv(referer);
   const streamUa = getEffectiveUserAgent();
   const q = `src=${encodeURIComponent(decoded.src)}${decoded.f ? `&f=${encodeURIComponent(decoded.f)}` : ""}${decoded.fn ? `&fn=${encodeURIComponent(decoded.fn)}` : ""}`;
   const res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "*/*",
       Referer: referer,
@@ -1012,6 +1165,7 @@ async function resolveLazyServerRef(decoded) {
     }),
     timeoutMs: 12e3
   });
+  mergeSetCookiesFromResponse(res);
   if (!res.ok) throw kino.error("unavailable", `server resolve ${res.status}`);
   const bodyText = res.text();
   const streamUrl = extractPlayableUrlFromText(bodyText);
@@ -1026,19 +1180,16 @@ async function resolveLazyServerRef(decoded) {
   }
   const iframeUrl = extractIframeUrlFromText(bodyText);
   if (iframeUrl && typeof kino.browser?.capture === "function") {
-    const cap = await kino.browser.capture({
-      url: iframeUrl,
-      headers: { Referer: referer },
-      match: "\\.(m3u8|mp4)(\\?|$)",
-      timeoutMs: 18e3
-    });
-    return {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: { Referer: iframeUrl, "User-Agent": DEFAULT_UA },
-      label: decoded.label,
-      expiresInSeconds: 3600
-    };
+    const cap = await captureUrlWithHints(iframeUrl, referer, streamUa, { withCookieWait: true });
+    if (cap?.url) {
+      return {
+        url: cap.url,
+        mime: inferMime(cap.url),
+        headers: cap.headers || { Referer: iframeUrl, "User-Agent": streamUa },
+        label: decoded.label,
+        expiresInSeconds: 3600
+      };
+    }
   }
   throw kino.error("unavailable", "no playable url on server");
 }
@@ -1055,12 +1206,11 @@ async function resolveBingeApiRef(decoded) {
       )
     });
   }
-  const cap = await kino.browser.capture({
-    url: embedUrl,
-    headers: { Referer: `${BINGEAPI_BASE}/` },
-    match: "\\.(m3u8|mp4)(\\?|$)",
-    timeoutMs: 18e3
-  });
+  const streamUa = getEffectiveUserAgent();
+  const cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, { withCookieWait: true });
+  if (!cap?.url) {
+    throw kino.error("unavailable", "bingeapi capture returned no url");
+  }
   const subs = Array.isArray(cap.subtitles) ? cap.subtitles.map((s) => ({
     lang: s.lang || "es",
     label: s.label || "Español",
@@ -1069,7 +1219,7 @@ async function resolveBingeApiRef(decoded) {
   return {
     url: cap.url,
     mime: inferMime(cap.url),
-    headers: cap.headers || { Referer: `${BINGEAPI_BASE}/`, "User-Agent": DEFAULT_UA },
+    headers: cap.headers || { Referer: `${BINGEAPI_BASE}/`, "User-Agent": streamUa },
     label: `BingeAPI (${BINGEAPI_SERVERS[0].name})`,
     ...subs.length ? { subtitles: subs } : {},
     expiresInSeconds: 3600
@@ -1132,30 +1282,37 @@ async function resolve(ref) {
   }
   const playUrl = isSeries ? `${BASE_URL}/tv/play/${encodeURIComponent(slug)}/${season}/${episode}` : `${BASE_URL}/movie/play/${encodeURIComponent(slug)}`;
   const playRes = await kino.fetch(playUrl, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       Referer: `${BASE_URL}/`
     }),
     timeoutMs: 14e3
   });
+  mergeSetCookiesFromResponse(playRes);
   if (playRes.status === 404) {
     if (tmdbId) return resolveBingeApiRef({ mediaKind, tmdbId, season, episode });
     throw kino.error("not_found", "play page 404");
   }
-  const html = playRes.text();
+  let html = playRes.text();
   if (isPlayResponseBlocked(playRes, html)) {
-    throw kino.error("auth_required", "turnstile_gate", {
-      userMessage: pickText(
-        "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
-        "Access verification required. Open this title inside BingeBang to verify this video."
-      )
-    });
+    const cachedHtml = getVerifiedPlayHtml(playUrl);
+    if (!cachedHtml) {
+      throw kino.error("auth_required", "turnstile_gate", {
+        userMessage: pickText(
+          "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
+          "Access verification required. Open this title inside BingeBang to verify this video."
+        )
+      });
+    }
+    html = cachedHtml;
   }
   const ticket = extractTicketFromHtml(html);
   const { f, fn, subId } = pickSourceQueryParams(html);
   await ensurePlayerEnv(playUrl);
   const streamUa = getEffectiveUserAgent();
   const directHtmlUrl = extractPlayableUrlFromText(html);
+  const directHtmlIframe = extractIframeUrlFromText(html);
   const alternatives = [];
   let primaryStream = null;
   if (ticket) {
@@ -1168,6 +1325,7 @@ async function resolve(ref) {
         fn ? `fn=${encodeURIComponent(fn)}` : ""
       ].filter(Boolean).join("&");
       const srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "application/json, text/plain, */*",
           Referer: playUrl,
@@ -1176,11 +1334,12 @@ async function resolve(ref) {
         }),
         timeoutMs: 12e3
       });
+      mergeSetCookiesFromResponse(srcRes);
       if (srcRes.ok) {
         const parsed = sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer);
         for (let i = 0; i < parsed.length && i < 8; i++) {
           const srv = parsed[i];
-          if (i === 0) {
+          if (!primaryStream) {
             if (srv.direct) {
               primaryStream = {
                 url: srv.direct,
@@ -1188,9 +1347,12 @@ async function resolve(ref) {
                 headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                 label: srv.label
               };
-            } else if (srv.src) {
+              continue;
+            }
+            if (srv.src) {
               const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
               const rRes = await kino.fetch(`${BASE_URL}/api/player/resolve?${rQs}`, {
+                cookies: false,
                 headers: buildHeaders({
                   Accept: "*/*",
                   Referer: playUrl,
@@ -1199,8 +1361,10 @@ async function resolve(ref) {
                 }),
                 timeoutMs: 1e4
               });
+              mergeSetCookiesFromResponse(rRes);
               if (rRes.ok) {
-                const resolvedUrl = extractPlayableUrlFromText(rRes.text());
+                const rBody = rRes.text();
+                const resolvedUrl = extractPlayableUrlFromText(rBody);
                 if (resolvedUrl) {
                   primaryStream = {
                     url: resolvedUrl,
@@ -1209,6 +1373,22 @@ async function resolve(ref) {
                     label: srv.label
                   };
                   continue;
+                }
+                const iframeUrl = extractIframeUrlFromText(rBody);
+                if (iframeUrl && typeof kino.browser?.capture === "function") {
+                  try {
+                    const cap = await captureUrlWithHints(iframeUrl, playUrl, streamUa, { withCookieWait: true });
+                    if (cap?.url) {
+                      primaryStream = {
+                        url: cap.url,
+                        mime: inferMime(cap.url),
+                        headers: cap.headers || { Referer: iframeUrl, "User-Agent": streamUa },
+                        label: srv.label
+                      };
+                      continue;
+                    }
+                  } catch {
+                  }
                 }
               }
               alternatives.push({
@@ -1255,24 +1435,49 @@ async function resolve(ref) {
       label: `${PLUGIN_NAME} Directo`
     };
   }
+  if (!primaryStream && directHtmlIframe && typeof kino.browser?.capture === "function") {
+    try {
+      const cap = await captureUrlWithHints(directHtmlIframe, playUrl, streamUa, { withCookieWait: true });
+      if (cap?.url) {
+        primaryStream = {
+          url: cap.url,
+          mime: inferMime(cap.url),
+          headers: cap.headers || { Referer: directHtmlIframe, "User-Agent": streamUa },
+          label: `${PLUGIN_NAME} Directo`
+        };
+      }
+    } catch {
+    }
+  }
   if (!primaryStream && typeof kino.browser?.capture === "function") {
+    const cookie = getStoredSessionCookie();
     const captureOpts = {
       url: playUrl,
-      headers: { Referer: `${BASE_URL}/` },
+      headers: {
+        Referer: `${BASE_URL}/`,
+        "User-Agent": streamUa,
+        ...cookie ? { Cookie: cookie } : {}
+      },
       match: "\\.(m3u8|mp4)(\\?|$)",
       timeoutMs: 2e4
     };
     if (kino.browser.captureAll === true) {
       captureOpts.captureAll = true;
       captureOpts.alsoMatch = ["/api/player/resolve"];
+      captureOpts.waitForCookie = "cf_clearance";
     }
-    const cap = await kino.browser.capture(captureOpts);
-    primaryStream = {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
-      label: `${PLUGIN_NAME} Auto`
-    };
+    try {
+      const cap = await kino.browser.capture(captureOpts);
+      if (cap?.url) {
+        primaryStream = {
+          url: cap.url,
+          mime: inferMime(cap.url),
+          headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
+          label: `${PLUGIN_NAME} Auto`
+        };
+      }
+    } catch {
+    }
   }
   if (!primaryStream) {
     if (tmdbId) return resolveBingeApiRef({ mediaKind, tmdbId, season, episode });
@@ -1376,16 +1581,39 @@ async function openVisualVerificationWindow({ url, title } = {}) {
     title: String(title || "BingeBang").slice(0, 60),
     collect: {
       cookies: VISUAL_COOKIE_NAMES,
+      html: true,
       finalUrl: true
     },
     userAgent: "browser",
     timeoutMs: 18e4
   });
   if (res?.status === "done") {
-    const { saved, names } = saveVisualBrowserSession(res);
-    return { ok: true, status: "done", saved, names, finalUrl: res.finalUrl || targetUrl };
+    const html = typeof res.html === "string" ? res.html : "";
+    const pageStillBlocked = Boolean(html && detectTurnstileGate(html, 200, {}));
+    const { saved, names, hasClearance } = saveVisualBrowserSession(res, {
+      targetUrl,
+      pageStillBlocked
+    });
+    return {
+      ok: true,
+      status: "done",
+      saved,
+      names,
+      hasClearance,
+      pageStillBlocked,
+      html: pageStillBlocked ? "" : html,
+      finalUrl: res.finalUrl || targetUrl
+    };
   }
-  return { ok: false, status: res?.status || "closed", saved: false, names: [] };
+  return {
+    ok: false,
+    status: res?.status || "closed",
+    saved: false,
+    names: [],
+    hasClearance: false,
+    pageStillBlocked: false,
+    html: ""
+  };
 }
 async function validateSettings(draft) {
   await Promise.resolve();
@@ -1638,6 +1866,7 @@ var SCREEN_CACHE_KEY = "bb_screen_home_cache_v2";
 var CATALOG_PAGE_LIMIT = 48;
 var CATALOG_MAX_ITEMS = 120;
 var GRID_CHUNK_SIZE = 48;
+var MAX_CALENDAR_WEEK = 6;
 function trimItemForState(item) {
   if (!item || typeof item !== "object") return null;
   const out = {
@@ -1775,14 +2004,21 @@ async function fetchCalendarDays(week = 0) {
     timeoutMs: 9e3
   });
   const days = Array.isArray(data?.days) ? data.days : [];
-  const mappedDays = days.slice(0, 7).map((d) => ({
-    date: String(d?.label || d?.date || ""),
-    items: (Array.isArray(d?.episodes) ? d.episodes : []).slice(0, 12).map((ep) => mapCalendarEpisodeToItem(ep, d?.date || "")).filter(Boolean).map(trimItemForState)
-  })).filter((d) => d.items.length > 0);
+  const mappedDays = days.slice(0, 7).map((d) => {
+    const label = String(d?.label || "").trim();
+    const sub = String(d?.sub || "").trim();
+    const isoDate = String(d?.date || "").trim();
+    const titleDate = label && sub ? `${label} · ${sub}` : label || isoDate;
+    return {
+      isoDate: isoDate || titleDate,
+      date: titleDate,
+      items: (Array.isArray(d?.episodes) ? d.episodes : []).slice(0, 12).map((ep) => mapCalendarEpisodeToItem(ep, isoDate || titleDate)).filter(Boolean).map(trimItemForState)
+    };
+  }).filter((d) => d.items.length > 0);
   return {
     days: mappedDays,
     week: Number.isFinite(Number(data?.week)) ? Number(data.week) : safeWeek,
-    hasMore: Boolean(data?.has_more) && mappedDays.length > 0
+    hasMore: Boolean(data?.has_more) && mappedDays.length > 0 && safeWeek < MAX_CALENDAR_WEEK
   };
 }
 async function fetchDetailByArgs(args) {
@@ -2210,6 +2446,25 @@ function buildCatalogBody({ data, loading, device, lang }) {
       icon: "expand_more",
       onPressed: { event: "loadMoreCatalog" }
     });
+  } else if (items.length > 0) {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "MaterialBanner",
+      key: "catalog_end_banner",
+      role: "info",
+      text: "No hay más que mostrar.",
+      textEn: "No more to show."
+    });
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "catalog_load_more_done",
+      enabled: false,
+      labelText: "No hay más que mostrar",
+      labelTextEn: "No more to show",
+      icon: "check",
+      onPressed: { event: "loadMoreCatalog" }
+    });
   }
   return nodes;
 }
@@ -2252,7 +2507,8 @@ function buildCalendarBody({ data, loading, device }) {
     });
     if (i < days.length - 1) nodes.push({ type: "Spacer", height: 16 });
   }
-  if (data.calendarHasMore && (Number(data.calendarWeek) || 0) < 2) {
+  const canLoadMoreCalendar = data.calendarHasMore !== false && (Number(data.calendarWeek) || 0) < MAX_CALENDAR_WEEK;
+  if (canLoadMoreCalendar) {
     nodes.push({ type: "Spacer", height: 16 });
     nodes.push({
       type: "ElevatedButton",
@@ -2260,6 +2516,25 @@ function buildCalendarBody({ data, loading, device }) {
       labelText: "Cargar más episodios",
       labelTextEn: "Load more episodes",
       icon: "expand_more",
+      onPressed: { event: "loadMoreCalendar" }
+    });
+  } else {
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "MaterialBanner",
+      key: "calendar_end_banner",
+      role: "info",
+      text: "No hay más que mostrar.",
+      textEn: "No more to show."
+    });
+    nodes.push({ type: "Spacer", height: 16 });
+    nodes.push({
+      type: "ElevatedButton",
+      key: "calendar_load_more_done",
+      enabled: false,
+      labelText: "No hay más que mostrar",
+      labelTextEn: "No more to show",
+      icon: "check",
       onPressed: { event: "loadMoreCalendar" }
     });
   }
@@ -2713,12 +2988,14 @@ async function screenEvent(event = {}) {
     }
     try {
       const playRes = await kino.fetch(info.playUrl, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           Referer: `${BASE_URL}/`
         }),
         timeoutMs: 1e4
       });
+      mergeSetCookiesFromResponse(playRes);
       const html = playRes.text();
       if (isPlayResponseBlocked(playRes, html)) {
         return {
@@ -2782,22 +3059,32 @@ async function screenEvent(event = {}) {
         }
       };
     }
+    if (outcome.pageStillBlocked && !outcome.hasClearance) {
+      return {
+        state: { ...state, pendingPlay: pending },
+        dialog: buildVerificationDialog(pending, lang, true)
+      };
+    }
     let stillBlocked = false;
     try {
       const recheck = await kino.fetch(pending.playUrl, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           Referer: `${BASE_URL}/`
         }),
         timeoutMs: 1e4
       });
+      mergeSetCookiesFromResponse(recheck);
       const recheckHtml = recheck.text();
       stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
       if (!stillBlocked) {
         await ensurePlayerEnv(pending.playUrl);
+      } else if (outcome.saved && outcome.hasClearance && !outcome.pageStillBlocked && (extractPlayableUrlFromText(outcome.html) || extractIframeUrlFromText(outcome.html))) {
+        stillBlocked = false;
       }
     } catch {
-      stillBlocked = !outcome.saved;
+      stillBlocked = !outcome.hasClearance;
     }
     if (stillBlocked) {
       return {
@@ -2974,6 +3261,16 @@ async function screenEvent(event = {}) {
     }
   }
   if (name === "loadMoreCatalog") {
+    const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
+    if (state.catalogHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
+      return {
+        state: { ...state, catalogHasMore: false },
+        toast: {
+          text: pickText("No hay más que mostrar.", "No more to show.", lang),
+          role: "info"
+        }
+      };
+    }
     const nextPage = (Number(state.catalogPage) || 1) + 1;
     try {
       const res = await fetchCatalogResults({
@@ -2983,17 +3280,23 @@ async function screenEvent(event = {}) {
         provider: state.catProvider || "",
         page: nextPage
       });
-      const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
       const seenIds = new Set(existing.map((it) => it.id));
       const added = res.items.filter((it) => it && !seenIds.has(it.id));
       const merged = [...existing, ...added].slice(0, CATALOG_MAX_ITEMS);
+      const catalogHasMore = added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS;
       return {
         state: {
           ...state,
           catalogItems: merged,
           catalogPage: nextPage,
-          catalogHasMore: added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS
-        }
+          catalogHasMore
+        },
+        ...!catalogHasMore ? {
+          toast: {
+            text: pickText("No hay más que mostrar.", "No more to show.", lang),
+            role: "info"
+          }
+        } : {}
       };
     } catch {
       return {
@@ -3034,24 +3337,62 @@ async function screenEvent(event = {}) {
     }
   }
   if (name === "loadMoreCalendar") {
-    const nextWeek = (Number(state.calendarWeek) || 0) + 1;
+    const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
+    const currentWeek = Number(state.calendarWeek) || 0;
+    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK) {
+      return {
+        state: { ...state, calendarHasMore: false },
+        toast: {
+          text: pickText("No hay más que mostrar.", "No more to show.", lang),
+          role: "info"
+        }
+      };
+    }
+    const nextWeek = currentWeek + 1;
     try {
       const cal = await fetchCalendarDays(nextWeek);
-      const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
-      const merged = [...existing, ...cal.days].slice(0, 21);
+      const seenDates = new Set(existing.map((d) => String(d?.isoDate || d?.date || "").trim()).filter(Boolean));
+      const addedDays = cal.days.filter((d) => {
+        const key = String(d?.isoDate || d?.date || "").trim();
+        if (key && seenDates.has(key)) return false;
+        if (key) seenDates.add(key);
+        return Array.isArray(d?.items) && d.items.length > 0;
+      });
+      const merged = [...existing, ...addedDays].slice(0, 35);
+      const calendarHasMore = addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK;
       return {
         state: {
           ...state,
           calendarDays: merged,
           calendarWeek: cal.week,
-          calendarHasMore: cal.hasMore && nextWeek < 2
-        }
+          calendarHasMore
+        },
+        ...!calendarHasMore ? {
+          toast: {
+            text: pickText("No hay más que mostrar.", "No more to show.", lang),
+            role: "info"
+          }
+        } : {}
       };
-    } catch {
+    } catch (err) {
+      if (err?.code === "not_found") {
+        return {
+          state: { ...state, calendarHasMore: false },
+          toast: {
+            text: pickText("No hay más que mostrar.", "No more to show.", lang),
+            role: "info"
+          }
+        };
+      }
       return {
+        state: { ...state, calendarHasMore: false },
         toast: {
-          text: pickText("No se pudieron cargar más episodios.", "Could not load more episodes.", lang),
-          role: "warning"
+          text: pickText(
+            "No hay más que mostrar por el momento.",
+            "No more to show right now.",
+            lang
+          ),
+          role: "info"
         }
       };
     }

@@ -12,7 +12,23 @@ export const DEFAULT_UA =
 export const STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 export const STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
 export const STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
-export const VISUAL_COOKIE_NAMES = ["cf_clearance", "bb_session", "__cf_bm"];
+export const STORAGE_VERIFIED_PAGE_KEY = "bb_verified_play_page_v1";
+export const VISUAL_COOKIE_NAMES = [
+  "cf_clearance",
+  "__cf_bm",
+  "_cfuvid",
+  "cf_chl_rc_i",
+  "cf_chl_rc_ni",
+  "cf_chl_rc_m",
+  "bb_session",
+  "bb_gate",
+  "bb_player",
+  "bb_token",
+  "bb_csrf",
+  "bb_tz",
+  "session",
+  "connect.sid",
+];
 
 export const GENRES = [
   { id: 28, es: "Acción", en: "Action", kino: "accion" },

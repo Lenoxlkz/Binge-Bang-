@@ -14,7 +14,10 @@ import {
   fetchSpanishSubtitles,
   getEffectiveUserAgent,
   getSearchToken,
+  getStoredSessionCookie,
+  getVerifiedPlayHtml,
   lookupTmdbId,
+  mergeSetCookiesFromResponse,
 } from "./client.js";
 import {
   decodeRef,
@@ -441,6 +444,29 @@ export async function prepare() {
   }
 }
 
+async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false } = {}) {
+  if (typeof kino.browser?.capture !== "function") return null;
+  const headers = {
+    Referer: refererUrl || `${BASE_URL}/`,
+    "User-Agent": streamUa || getEffectiveUserAgent(),
+  };
+  if (targetUrl.startsWith(BASE_URL)) {
+    const cookie = getStoredSessionCookie();
+    if (cookie) headers.Cookie = cookie;
+  }
+  const captureOpts = {
+    url: targetUrl,
+    headers,
+    match: "\\.(m3u8|mp4)(\\?|$)",
+    timeoutMs: 20000,
+  };
+  if (withCookieWait && kino.browser.captureAll === true) {
+    captureOpts.captureAll = true;
+    captureOpts.waitForCookie = "cf_clearance";
+  }
+  return kino.browser.capture(captureOpts);
+}
+
 async function resolveLazyServerRef(decoded) {
   const referer =
     decoded.mediaKind === "series"
@@ -448,17 +474,23 @@ async function resolveLazyServerRef(decoded) {
       : `${BASE_URL}/movie/play/${decoded.slug}`;
 
   const pageRes = await kino.fetch(referer, {
+    cookies: false,
     headers: buildHeaders({ Accept: "text/html,application/xhtml+xml", Referer: `${BASE_URL}/` }),
     timeoutMs: 12000,
   });
-  const html = pageRes.text();
+  mergeSetCookiesFromResponse(pageRes);
+  let html = pageRes.text();
   if (isPlayResponseBlocked(pageRes, html)) {
-    throw kino.error("auth_required", "turnstile_gate", {
-      userMessage: pickText(
-        "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
-        "Access verification requested. Start playback from BingeBang to verify this video."
-      ),
-    });
+    const cachedHtml = getVerifiedPlayHtml(referer);
+    if (!cachedHtml) {
+      throw kino.error("auth_required", "turnstile_gate", {
+        userMessage: pickText(
+          "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
+          "Access verification requested. Start playback from BingeBang to verify this video."
+        ),
+      });
+    }
+    html = cachedHtml;
   }
 
   const ticket = extractTicketFromHtml(html);
@@ -467,6 +499,7 @@ async function resolveLazyServerRef(decoded) {
 
   const q = `src=${encodeURIComponent(decoded.src)}${decoded.f ? `&f=${encodeURIComponent(decoded.f)}` : ""}${decoded.fn ? `&fn=${encodeURIComponent(decoded.fn)}` : ""}`;
   const res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "*/*",
       Referer: referer,
@@ -475,6 +508,7 @@ async function resolveLazyServerRef(decoded) {
     }),
     timeoutMs: 12000,
   });
+  mergeSetCookiesFromResponse(res);
   if (!res.ok) throw kino.error("unavailable", `server resolve ${res.status}`);
 
   const bodyText = res.text();
@@ -491,19 +525,16 @@ async function resolveLazyServerRef(decoded) {
 
   const iframeUrl = extractIframeUrlFromText(bodyText);
   if (iframeUrl && typeof kino.browser?.capture === "function") {
-    const cap = await kino.browser.capture({
-      url: iframeUrl,
-      headers: { Referer: referer },
-      match: "\\.(m3u8|mp4)(\\?|$)",
-      timeoutMs: 18000,
-    });
-    return {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: { Referer: iframeUrl, "User-Agent": DEFAULT_UA },
-      label: decoded.label,
-      expiresInSeconds: 3600,
-    };
+    const cap = await captureUrlWithHints(iframeUrl, referer, streamUa, { withCookieWait: true });
+    if (cap?.url) {
+      return {
+        url: cap.url,
+        mime: inferMime(cap.url),
+        headers: cap.headers || { Referer: iframeUrl, "User-Agent": streamUa },
+        label: decoded.label,
+        expiresInSeconds: 3600,
+      };
+    }
   }
 
   throw kino.error("unavailable", "no playable url on server");
@@ -527,12 +558,11 @@ async function resolveBingeApiRef(decoded) {
     });
   }
 
-  const cap = await kino.browser.capture({
-    url: embedUrl,
-    headers: { Referer: `${BINGEAPI_BASE}/` },
-    match: "\\.(m3u8|mp4)(\\?|$)",
-    timeoutMs: 18000,
-  });
+  const streamUa = getEffectiveUserAgent();
+  const cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, { withCookieWait: true });
+  if (!cap?.url) {
+    throw kino.error("unavailable", "bingeapi capture returned no url");
+  }
 
   const subs = Array.isArray(cap.subtitles)
     ? cap.subtitles.map((s) => ({
@@ -545,7 +575,7 @@ async function resolveBingeApiRef(decoded) {
   return {
     url: cap.url,
     mime: inferMime(cap.url),
-    headers: cap.headers || { Referer: `${BINGEAPI_BASE}/`, "User-Agent": DEFAULT_UA },
+    headers: cap.headers || { Referer: `${BINGEAPI_BASE}/`, "User-Agent": streamUa },
     label: `BingeAPI (${BINGEAPI_SERVERS[0].name})`,
     ...(subs.length ? { subtitles: subs } : {}),
     expiresInSeconds: 3600,
@@ -622,27 +652,33 @@ export async function resolve(ref) {
     : `${BASE_URL}/movie/play/${encodeURIComponent(slug)}`;
 
   const playRes = await kino.fetch(playUrl, {
+    cookies: false,
     headers: buildHeaders({
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       Referer: `${BASE_URL}/`,
     }),
     timeoutMs: 14000,
   });
+  mergeSetCookiesFromResponse(playRes);
 
   if (playRes.status === 404) {
     if (tmdbId) return resolveBingeApiRef({ mediaKind, tmdbId, season, episode });
     throw kino.error("not_found", "play page 404");
   }
 
-  const html = playRes.text();
+  let html = playRes.text();
   if (isPlayResponseBlocked(playRes, html)) {
-    // Nunca usar el navegador oculto para saltar Turnstile
-    throw kino.error("auth_required", "turnstile_gate", {
-      userMessage: pickText(
-        "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
-        "Access verification required. Open this title inside BingeBang to verify this video."
-      ),
-    });
+    const cachedHtml = getVerifiedPlayHtml(playUrl);
+    if (!cachedHtml) {
+      // Nunca usar el navegador oculto para saltar Turnstile
+      throw kino.error("auth_required", "turnstile_gate", {
+        userMessage: pickText(
+          "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
+          "Access verification required. Open this title inside BingeBang to verify this video."
+        ),
+      });
+    }
+    html = cachedHtml;
   }
 
   const ticket = extractTicketFromHtml(html);
@@ -651,6 +687,7 @@ export async function resolve(ref) {
   const streamUa = getEffectiveUserAgent();
 
   const directHtmlUrl = extractPlayableUrlFromText(html);
+  const directHtmlIframe = extractIframeUrlFromText(html);
   const alternatives = [];
   let primaryStream = null;
 
@@ -667,6 +704,7 @@ export async function resolve(ref) {
         .join("&");
 
       const srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
+        cookies: false,
         headers: buildHeaders({
           Accept: "application/json, text/plain, */*",
           Referer: playUrl,
@@ -675,12 +713,13 @@ export async function resolve(ref) {
         }),
         timeoutMs: 12000,
       });
+      mergeSetCookiesFromResponse(srcRes);
 
       if (srcRes.ok) {
         const parsed = sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer);
         for (let i = 0; i < parsed.length && i < 8; i++) {
           const srv = parsed[i];
-          if (i === 0) {
+          if (!primaryStream) {
             if (srv.direct) {
               primaryStream = {
                 url: srv.direct,
@@ -688,9 +727,12 @@ export async function resolve(ref) {
                 headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
                 label: srv.label,
               };
-            } else if (srv.src) {
+              continue;
+            }
+            if (srv.src) {
               const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
               const rRes = await kino.fetch(`${BASE_URL}/api/player/resolve?${rQs}`, {
+                cookies: false,
                 headers: buildHeaders({
                   Accept: "*/*",
                   Referer: playUrl,
@@ -699,8 +741,10 @@ export async function resolve(ref) {
                 }),
                 timeoutMs: 10000,
               });
+              mergeSetCookiesFromResponse(rRes);
               if (rRes.ok) {
-                const resolvedUrl = extractPlayableUrlFromText(rRes.text());
+                const rBody = rRes.text();
+                const resolvedUrl = extractPlayableUrlFromText(rBody);
                 if (resolvedUrl) {
                   primaryStream = {
                     url: resolvedUrl,
@@ -709,6 +753,23 @@ export async function resolve(ref) {
                     label: srv.label,
                   };
                   continue;
+                }
+                const iframeUrl = extractIframeUrlFromText(rBody);
+                if (iframeUrl && typeof kino.browser?.capture === "function") {
+                  try {
+                    const cap = await captureUrlWithHints(iframeUrl, playUrl, streamUa, { withCookieWait: true });
+                    if (cap?.url) {
+                      primaryStream = {
+                        url: cap.url,
+                        mime: inferMime(cap.url),
+                        headers: cap.headers || { Referer: iframeUrl, "User-Agent": streamUa },
+                        label: srv.label,
+                      };
+                      continue;
+                    }
+                  } catch {
+                    // continúa con el siguiente servidor o alternativa
+                  }
                 }
               }
               alternatives.push({
@@ -758,24 +819,52 @@ export async function resolve(ref) {
     };
   }
 
+  if (!primaryStream && directHtmlIframe && typeof kino.browser?.capture === "function") {
+    try {
+      const cap = await captureUrlWithHints(directHtmlIframe, playUrl, streamUa, { withCookieWait: true });
+      if (cap?.url) {
+        primaryStream = {
+          url: cap.url,
+          mime: inferMime(cap.url),
+          headers: cap.headers || { Referer: directHtmlIframe, "User-Agent": streamUa },
+          label: `${PLUGIN_NAME} Directo`,
+        };
+      }
+    } catch {
+      // fallback abajo
+    }
+  }
+
   if (!primaryStream && typeof kino.browser?.capture === "function") {
+    const cookie = getStoredSessionCookie();
     const captureOpts = {
       url: playUrl,
-      headers: { Referer: `${BASE_URL}/` },
+      headers: {
+        Referer: `${BASE_URL}/`,
+        "User-Agent": streamUa,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
       match: "\\.(m3u8|mp4)(\\?|$)",
       timeoutMs: 20000,
     };
     if (kino.browser.captureAll === true) {
       captureOpts.captureAll = true;
       captureOpts.alsoMatch = ["/api/player/resolve"];
+      captureOpts.waitForCookie = "cf_clearance";
     }
-    const cap = await kino.browser.capture(captureOpts);
-    primaryStream = {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
-      label: `${PLUGIN_NAME} Auto`,
-    };
+    try {
+      const cap = await kino.browser.capture(captureOpts);
+      if (cap?.url) {
+        primaryStream = {
+          url: cap.url,
+          mime: inferMime(cap.url),
+          headers: cap.headers || { Referer: playUrl, "User-Agent": streamUa },
+          label: `${PLUGIN_NAME} Auto`,
+        };
+      }
+    } catch {
+      // fallback a BingeAPI o error claro
+    }
   }
 
   if (!primaryStream) {

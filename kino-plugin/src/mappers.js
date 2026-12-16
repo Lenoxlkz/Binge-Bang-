@@ -268,9 +268,10 @@ export function extractTicketFromHtml(html) {
   const patterns = [
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
-    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{20,512})["']/i,
-    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{20,512})["']/i,
-    /data-ticket=["']([A-Za-z0-9._~-]{20,512})["']/i,
+    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /data-ticket=["']([A-Za-z0-9._~-]{16,512})["']/i,
   ];
   for (const re of patterns) {
     const m = re.exec(html);

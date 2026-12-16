@@ -340,3 +340,120 @@ test("calendar nav maps episode images cleanly without drops", async () => {
     assert.deepEqual(realDrops, []);
   });
 });
+
+test("calendar stops on has_more:false, disables button with No hay más que mostrar, and blocks reckless extra requests", async () => {
+  const storageMap = new Map();
+  let fetchCount = 0;
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: {
+      get: (k) => storageMap.get(k),
+      set: (k, v) => storageMap.set(k, v),
+      delete: (k) => storageMap.delete(k),
+    },
+    error: (code, msg) => Object.assign(new Error(msg), { code }),
+    fetch: async (url) => {
+      fetchCount++;
+      const week = url.includes("week=1") ? 1 : 0;
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        text: () => "",
+        json: () => ({
+          ok: true,
+          week,
+          has_more: week === 0,
+          days: [
+            {
+              date: week === 0 ? "2026-12-16" : "2026-12-09",
+              label: "Wednesday",
+              sub: week === 0 ? "December 16" : "December 9",
+              episodes: [
+                {
+                  episode_id: week === 0 ? 101 : 102,
+                  show_id: week === 0 ? 501 : 502,
+                  show_name: week === 0 ? "Show A" : "Show B",
+                  show_backdrop: "/backdrop.jpg",
+                  show_url: "/tv/watch/show-a",
+                  season: 1,
+                  episode: 1,
+                },
+              ],
+            },
+          ],
+        }),
+      };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const w0 = await screenEvent({ name: "nav", value: "calendar", state: createSampleState(), lang: "es-CO" });
+    assert.equal(w0.state.calendarHasMore, true);
+
+    const w1 = await screenEvent({ name: "loadMoreCalendar", state: w0.state, lang: "es-CO" });
+    assert.equal(w1.state.calendarDays.length, 2);
+    assert.equal(w1.state.calendarHasMore, false);
+    assert.equal(w1.toast.text, "No hay más que mostrar.");
+
+    const fetchesBeforeRecklessTap = fetchCount;
+    const recklessTap = await screenEvent({ name: "loadMoreCalendar", state: w1.state, lang: "es-CO" });
+    assert.equal(fetchCount, fetchesBeforeRecklessTap);
+    assert.equal(recklessTap.toast.text, "No hay más que mostrar.");
+
+    const tree = await screen({ ...fakeScreenContext({ device: "phone", lang: "es" }), state: w1.state });
+    const checked = checkScreenTree(tree, "es", WIDGETS, { apiVersion: 20 });
+    const realDrops = checked.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar"));
+    assert.deepEqual(realDrops, []);
+    const banner = tree.body.children.find((n) => n.key === "calendar_end_banner");
+    const doneBtn = tree.body.children.find((n) => n.key === "calendar_load_more_done");
+    assert.equal(banner.text, "No hay más que mostrar.");
+    assert.equal(doneBtn.enabled, false);
+    assert.equal(doneBtn.labelText, "No hay más que mostrar");
+  });
+});
+
+test("verifyPendingPlay rejects early Done tap when visualBrowser HTML is still blocked by Cloudflare", async () => {
+  const storageMap = new Map();
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: {
+      get: (k) => storageMap.get(k),
+      set: (k, v) => storageMap.set(k, v),
+      delete: (k) => storageMap.delete(k),
+    },
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    visualBrowser: {
+      available: true,
+      open: async () => ({
+        status: "done",
+        userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
+        cookies: {},
+        html: "<html><title>Just a moment...</title></html>",
+      }),
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const ans = await screenEvent({
+      name: "verifyPendingPlay",
+      state: {
+        ...createSampleState(),
+        pendingPlay: {
+          ref: "m|12|inception-2010-uyknsn|27205|Inception|2010",
+          id: "m-12",
+          kind: "movie",
+          title: "Inception",
+          playUrl: "https://bingebang.sx/movie/play/inception-2010-uyknsn",
+          goKind: "play",
+        },
+      },
+      lang: "es-CO",
+    });
+    assert.ok(ans.dialog);
+    assert.equal(ans.go, undefined);
+  });
+});
+

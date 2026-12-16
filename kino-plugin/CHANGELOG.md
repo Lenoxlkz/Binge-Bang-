@@ -2,6 +2,12 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.2] - 2026-12-16
+
+### Fixed
+- **Cloudflare Cookie Persistence & Playback Resolution**: Bypassed `kino.fetch`'s separate `CookieJar` (`cookies: false`) so saved `cf_clearance`, `bb_session`, and related cookies from `kino.visualBrowser` are never overwritten or duplicated, matched `Sec-CH-UA` headers to the visual browser's Chrome `User-Agent`, cleared stale `kino.cookies`, added `iframeUrl` embed capture in primary resolution (`resolve()`), and cached verified player HTML (`collect.html`) as a fallback if Cloudflare challenges OkHttp's TLS fingerprint.
+- **No-More-To-Show Tolerance (Calendar & Catalog)**: Deduplicated calendar weeks by ISO date, disabled the load-more button (`enabled: false`) alongside a `"No hay más que mostrar"` banner once `has_more` is false or no new items remain, and short-circuited `loadMoreCalendar` / `loadMoreCatalog` so exhausted feeds trigger zero unnecessary network requests.
+
 ## [1.0.1] - 2026-12-16
 
 ### Fixed

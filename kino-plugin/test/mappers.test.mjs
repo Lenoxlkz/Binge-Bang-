@@ -201,3 +201,75 @@ test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish
     assert.ok(out.alternatives.some((a) => a.label.includes("BingeAPI") && a.ref.startsWith("bingeapi|")));
   });
 });
+
+test("resolve uses cookies:false, preserves Sec-CH-UA, captures iframe from player/resolve, and honors verified HTML fallback", async () => {
+  const storageMap = new Map();
+  storageMap.set("bb_session_cookie_v1", "cf_clearance=cf_ok_1; bb_session=bb_ok_1");
+  storageMap.set(
+    "bb_session_ua_v1",
+    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36"
+  );
+  storageMap.set("bb_verified_play_page_v1", {
+    url: "https://bingebang.sx/movie/play/inception-2010-uyknsn",
+    html: '<meta name="bb-ticket" content="tkt_verified_html_1234567890">',
+  });
+
+  const seenFetchOpts = [];
+  let capturedIframeUrl = "";
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: (k) => (k === "includeSubtitles" ? false : "") },
+    storage: {
+      get: (k) => storageMap.get(k),
+      set: (k, v) => storageMap.set(k, v),
+      delete: (k) => storageMap.delete(k),
+    },
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (opts) => {
+        capturedIframeUrl = opts.url;
+        return { url: "https://stream.embedcdn.net/hls/master.m3u8", headers: { Referer: opts.url } };
+      },
+    },
+    fetch: async (url, opts = {}) => {
+      seenFetchOpts.push({ url, opts });
+      if (url.includes("/movie/play/")) {
+        return { ok: false, status: 403, headers: {}, text: () => "<html>Just a moment...</html>" };
+      }
+      if (url.includes("/api/player/env")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}' };
+      }
+      if (url.includes("/api/player/sources")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "{}",
+          json: () => ({ sources: [{ label: "Yildun Embed", src: "emb_1" }] }),
+        };
+      }
+      if (url.includes("/api/player/resolve")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => '{"iframe":"https://embed.cdn-example.com/e/xyz"}',
+        };
+      }
+      return { ok: false, status: 404, headers: {}, text: () => "" };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const out = await resolve("m|12|inception-2010-uyknsn|27205|Inception|2010");
+    assert.equal(out.url, "https://stream.embedcdn.net/hls/master.m3u8");
+    assert.equal(capturedIframeUrl, "https://embed.cdn-example.com/e/xyz");
+    assert.ok(seenFetchOpts.length >= 3);
+    for (const entry of seenFetchOpts) {
+      assert.equal(entry.opts.cookies, false);
+      assert.ok(entry.opts.headers["Sec-CH-UA"].includes('v="140"'));
+    }
+  });
+});
+
