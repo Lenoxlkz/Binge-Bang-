@@ -42,6 +42,7 @@ node sdk/run.mjs --lang en . screen
 
 | Versión | Fecha | Estado | Notas clave |
 | :--- | :--- | :--- | :--- |
+| `1.0.3` | 2026-12-16 | Corrección | Firma real de `kino.browser.capture(url, options)` y lectura de `cap.media[0]` para evitar `invalid_request: the address must be http or https` en `resolve()` |
 | `1.0.2` | 2026-12-16 | Corrección | Aislamiento de jar de cookies (`cookies: false`) + `Sec-CH-UA` + captura de iframe en `resolve()` y fallback HTML de ventana visual; tolerancia «No hay más que mostrar» con botón deshabilitado (`enabled: false`) en Calendario y Catálogo |
 | `1.0.1` | 2026-12-16 | Corrección | Botón «Listo» y cookies multi-clave + User-Agent en ventana visual, paginación real «Cargar más» en Catálogo/Calendario/Home, diálogo de verificación previo a la URL exacta del video e imágenes del calendario |
 | `1.0.0` | 2026-12-15 | Inicial | Catálogo completo BingeBang, filtros por plataforma/género, episodios, subtítulos ES, pantalla unificada Móvil/TV, verificación visual y borrador Kino Social |

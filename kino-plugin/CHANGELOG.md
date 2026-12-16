@@ -2,6 +2,11 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.3] - 2026-12-16
+
+### Fixed
+- **Browser Capture Signature & `media[]` Extraction**: Fixed every `kino.browser.capture(url, options)` call in `resolve()` (previously passed a single options object `{ url }`, causing `invalid_request: the address must be http or https`), extracted the resolved stream from `cap.media[0]` / `cap.requests[]` instead of non-existent `cap.url`, kept `autoplay` enabled for embed players, and converted blocked fallback captures into a clean `auth_required` signal.
+
 ## [1.0.2] - 2026-12-16
 
 ### Fixed

@@ -227,9 +227,15 @@ test("resolve uses cookies:false, preserves Sec-CH-UA, captures iframe from play
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     browser: {
       captureAll: true,
-      capture: async (opts) => {
-        capturedIframeUrl = opts.url;
-        return { url: "https://stream.embedcdn.net/hls/master.m3u8", headers: { Referer: opts.url } };
+      capture: async (url, opts) => {
+        assert.equal(typeof url, "string");
+        assert.equal(opts.url, undefined);
+        capturedIframeUrl = url;
+        return {
+          media: [{ url: "https://stream.embedcdn.net/hls/master.m3u8", headers: { Referer: url } }],
+          subtitles: [],
+          finalUrl: url,
+        };
       },
     },
     fetch: async (url, opts = {}) => {
