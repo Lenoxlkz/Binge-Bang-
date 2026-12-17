@@ -2,6 +2,11 @@ import {
   BASE_URL,
   DEFAULT_UA,
   OPENSUBTITLES_BASE,
+  STORAGE_CALENDAR_CACHE_KEY,
+  STORAGE_CATALOG_CACHE_KEY,
+  STORAGE_DETAIL_CACHE_KEY,
+  STORAGE_HOME_CACHE_KEY,
+  STORAGE_SEARCH_CACHE_KEY,
   STORAGE_SEARCH_TOKEN_KEY,
   STORAGE_SESSION_COOKIE_KEY,
   STORAGE_SESSION_UA_KEY,
@@ -10,7 +15,78 @@ import {
 import { extractSearchTokenFromHtml } from "./mappers.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const VERIFIED_PAGE_TTL_MS = 3 * 60 * 1000;
+const VERIFIED_PAGE_TTL_MS = 5 * 60 * 1000;
+
+export function logInfo(tag, detail) {
+  try {
+    if (typeof kino !== "undefined" && typeof kino.log === "function") {
+      const msg = detail && typeof detail === "object" ? JSON.stringify(detail) : String(detail || "");
+      kino.log(`[${tag}] ${msg.slice(0, 320)}`);
+    }
+  } catch {
+    // ignore log failures
+  }
+}
+
+export function storageGetJson(key) {
+  try {
+    const raw = kino.storage?.get(key);
+    if (!raw) return null;
+    if (typeof raw === "object") return raw;
+    if (typeof raw === "string") {
+      return JSON.parse(raw);
+    }
+  } catch {
+    // ignore malformed json or storage failure
+  }
+  return null;
+}
+
+export function storageSetJson(key, value, opts) {
+  try {
+    if (typeof kino.storage?.set === "function") {
+      kino.storage.set(key, JSON.stringify(value), opts);
+      return true;
+    }
+  } catch {
+    // ignore storage write failures (e.g. quota)
+  }
+  return false;
+}
+
+export function storageRemove(key) {
+  try {
+    if (typeof kino.storage?.remove === "function") {
+      kino.storage.remove(key);
+    } else if (typeof kino.storage?.delete === "function") {
+      kino.storage.delete(key);
+    }
+  } catch {
+    // ignore remove error
+  }
+}
+
+export function condenseVerifiedHtml(html) {
+  if (typeof html !== "string" || !html) return "";
+  if (html.length <= 28000) return html;
+  const parts = [];
+  const metaMatches = html.match(/<meta\b[^>]*>/gi) || [];
+  for (const m of metaMatches) {
+    if (/bb-ticket|bb-st|title|og:/i.test(m)) parts.push(m);
+  }
+  const iframeMatches = html.match(/<iframe\b[^>]*>[\s\S]*?<\/iframe>|<iframe\b[^>]*>/gi) || [];
+  for (const f of iframeMatches) {
+    parts.push(f.slice(0, 1000));
+  }
+  const scriptMatches = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
+  for (const s of scriptMatches) {
+    if (/ticket|bb-ticket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
+      parts.push(s.slice(0, 6000));
+    }
+  }
+  const combined = parts.join("\n").slice(0, 28000);
+  return combined.length >= 40 ? combined : html.slice(0, 28000);
+}
 
 function acceptLanguageHeader() {
   const lang = typeof kino !== "undefined" && kino.lang ? String(kino.lang) : "es-CO";
@@ -184,20 +260,16 @@ export function saveVisualBrowserSession(vbRes, opts = {}) {
       // ignore UA storage failure
     }
   }
-  if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 200) {
-    try {
-      const pageUrl = String(vbRes.finalUrl || opts.targetUrl || "");
-      kino.storage.set(
-        STORAGE_VERIFIED_PAGE_KEY,
-        {
-          url: pageUrl,
-          html: vbRes.html.slice(0, 90000),
-        },
-        { ttlMs: VERIFIED_PAGE_TTL_MS }
-      );
-    } catch {
-      // ignore optional verified page cache
-    }
+  if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 60) {
+    const pageUrl = String(vbRes.finalUrl || opts.targetUrl || "");
+    storageSetJson(
+      STORAGE_VERIFIED_PAGE_KEY,
+      {
+        url: pageUrl,
+        html: condenseVerifiedHtml(vbRes.html),
+      },
+      { ttlMs: VERIFIED_PAGE_TTL_MS }
+    );
   }
   clearInternalCookieJar();
   return {
@@ -209,11 +281,21 @@ export function saveVisualBrowserSession(vbRes, opts = {}) {
 
 export function getVerifiedPlayHtml(targetUrl) {
   try {
-    const cached = kino.storage.get(STORAGE_VERIFIED_PAGE_KEY);
+    const cached = storageGetJson(STORAGE_VERIFIED_PAGE_KEY);
     if (!cached || typeof cached.html !== "string" || !cached.html) return "";
     if (!targetUrl || !cached.url) return cached.html;
-    const strip = (u) => String(u).split("?")[0].replace(/\/+$/, "");
-    if (strip(cached.url) === strip(targetUrl) || strip(cached.url).endsWith(strip(targetUrl).replace(BASE_URL, ""))) {
+    const normPath = (u) =>
+      String(u)
+        .replace(/^https?:\/\/[^/]+/i, "")
+        .split("?")[0]
+        .replace(/\/+$/, "");
+    const cachedPath = normPath(cached.url);
+    const targetPath = normPath(targetUrl);
+    if (
+      cachedPath === targetPath ||
+      (targetPath && cachedPath.endsWith(targetPath)) ||
+      (cachedPath && targetPath.endsWith(cachedPath))
+    ) {
       return cached.html;
     }
   } catch {
@@ -223,14 +305,15 @@ export function getVerifiedPlayHtml(targetUrl) {
 }
 
 export function clearStoredSession() {
-  try {
-    kino.storage.delete(STORAGE_SESSION_COOKIE_KEY);
-    kino.storage.delete(STORAGE_SESSION_UA_KEY);
-    kino.storage.delete(STORAGE_SEARCH_TOKEN_KEY);
-    kino.storage.delete(STORAGE_VERIFIED_PAGE_KEY);
-  } catch {
-    // ignore
-  }
+  storageRemove(STORAGE_SESSION_COOKIE_KEY);
+  storageRemove(STORAGE_SESSION_UA_KEY);
+  storageRemove(STORAGE_SEARCH_TOKEN_KEY);
+  storageRemove(STORAGE_VERIFIED_PAGE_KEY);
+  storageRemove(STORAGE_HOME_CACHE_KEY);
+  storageRemove(STORAGE_CATALOG_CACHE_KEY);
+  storageRemove(STORAGE_CALENDAR_CACHE_KEY);
+  storageRemove(STORAGE_SEARCH_CACHE_KEY);
+  storageRemove(STORAGE_DETAIL_CACHE_KEY);
   clearInternalCookieJar();
 }
 
@@ -357,8 +440,8 @@ export async function lookupTmdbId({ title, year, kind }) {
   await Promise.resolve();
   if (typeof kino.tmdb !== "function" || !title) return undefined;
   const cacheKey = `tmdb_map_${kind}_${title.toLowerCase().slice(0, 40)}_${year || ""}`;
-  const cached = kino.storage.get(cacheKey);
-  if (typeof cached === "number" && cached > 0) return cached;
+  const cached = Number(kino.storage?.get(cacheKey));
+  if (Number.isFinite(cached) && cached > 0) return cached;
 
   try {
     const endpoint = kind === "series" ? "/search/tv" : "/search/movie";
@@ -369,7 +452,7 @@ export async function lookupTmdbId({ title, year, kind }) {
     const res = await kino.tmdb(endpoint, params);
     const first = Array.isArray(res?.results) ? res.results[0] : null;
     if (first && Number.isFinite(Number(first.id))) {
-      kino.storage.set(cacheKey, Number(first.id), { ttlMs: 7 * 24 * 60 * 60 * 1000 });
+      kino.storage?.set(cacheKey, String(Number(first.id)), { ttlMs: 7 * 24 * 60 * 60 * 1000 });
       return Number(first.id);
     }
   } catch {

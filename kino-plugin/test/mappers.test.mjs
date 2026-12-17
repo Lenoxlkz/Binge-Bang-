@@ -100,17 +100,20 @@ function withMockKino(mockKino, fn) {
     });
 }
 
+function createRealStorage(map = new Map()) {
+  return {
+    get: (k) => map.get(k),
+    set: (k, v) => map.set(k, String(v)),
+    remove: (k) => map.delete(k),
+  };
+}
+
 test("resolve rejects Turnstile gate cleanly without calling kino.browser.capture", async () => {
   let browserCalled = false;
-  const storageMap = new Map();
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     browser: {
       capture: async () => {
@@ -135,18 +138,15 @@ test("resolve rejects Turnstile gate cleanly without calling kino.browser.captur
   });
 });
 
-test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish subtitles", async () => {
+test("resolve calls bare /api/player/sources first, handles workers.dev .txt HLS manifests, lazy copies, and backup", async () => {
   const storageMap = new Map();
+  let sourcesBareCalled = false;
   const mockKino = {
     lang: "es-CO",
     config: {
       get: (k) => (k === "includeSubtitles" ? true : k === "preferredServer" ? "auto" : ""),
     },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     fetch: async (url) => {
       if (url.includes("/movie/play/")) {
@@ -166,7 +166,8 @@ test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish
           json: () => ({ ok: true }),
         };
       }
-      if (url.includes("/api/player/sources")) {
+      if (url === "https://bingebang.sx/api/player/sources") {
+        sourcesBareCalled = true;
         return {
           ok: true,
           status: 200,
@@ -185,7 +186,15 @@ test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish
           ok: true,
           status: 200,
           headers: {},
-          text: () => '{"url":"https://cdn.bingebang.sx/hls/inception.m3u8"}',
+          text: () => '{"url":"https://abc.uda7w02y.workers.dev/tok123.txt?r=abc"}',
+        };
+      }
+      if (url.includes("workers.dev/tok123.txt")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=1200000\nseg.m3u8",
         };
       }
       return { ok: false, status: 404, headers: {}, text: () => "" };
@@ -194,7 +203,8 @@ test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish
 
   await withMockKino(mockKino, async () => {
     const out = await resolve("m|12|inception-2010-uyknsn|27205|Inception|2010");
-    assert.equal(out.url, "https://cdn.bingebang.sx/hls/inception.m3u8");
+    assert.equal(sourcesBareCalled, true);
+    assert.equal(out.url, "https://abc.uda7w02y.workers.dev/tok123.txt?r=abc");
     assert.equal(out.mime, "application/x-mpegURL");
     assert.equal(out.label, "Yildun 4K");
     assert.ok(out.alternatives.some((a) => a.label === "Sirius 4K" && a.ref.startsWith("srv|")));
@@ -202,34 +212,34 @@ test("resolve extracts primary stream, lazy copies, BingeAPI backup, and Spanish
   });
 });
 
-test("resolve uses cookies:false, preserves Sec-CH-UA, captures iframe from player/resolve, and honors verified HTML fallback", async () => {
+test("resolve uses cookies:false, preserves Sec-CH-UA, captures iframe from player/resolve, never calls capture on bingebang.sx playUrl, and honors JSON verified HTML fallback", async () => {
   const storageMap = new Map();
   storageMap.set("bb_session_cookie_v1", "cf_clearance=cf_ok_1; bb_session=bb_ok_1");
   storageMap.set(
     "bb_session_ua_v1",
     "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36"
   );
-  storageMap.set("bb_verified_play_page_v1", {
-    url: "https://bingebang.sx/movie/play/inception-2010-uyknsn",
-    html: '<meta name="bb-ticket" content="tkt_verified_html_1234567890">',
-  });
+  storageMap.set(
+    "bb_verified_play_page_v1",
+    JSON.stringify({
+      url: "https://bingebang.sx/movie/play/inception-2010-uyknsn",
+      html: '<meta name="bb-ticket" content="tkt_verified_html_1234567890">',
+    })
+  );
 
   const seenFetchOpts = [];
   let capturedIframeUrl = "";
   const mockKino = {
     lang: "es-CO",
     config: { get: (k) => (k === "includeSubtitles" ? false : "") },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     browser: {
       captureAll: true,
       capture: async (url, opts) => {
         assert.equal(typeof url, "string");
         assert.equal(opts.url, undefined);
+        assert.ok(!url.includes("bingebang.sx/movie/play/"));
         capturedIframeUrl = url;
         return {
           media: [{ url: "https://stream.embedcdn.net/hls/master.m3u8", headers: { Referer: url } }],
@@ -276,6 +286,36 @@ test("resolve uses cookies:false, preserves Sec-CH-UA, captures iframe from play
       assert.equal(entry.opts.cookies, false);
       assert.ok(entry.opts.headers["Sec-CH-UA"].includes('v="140"'));
     }
+  });
+});
+
+test("resolve avoids hanging capture on bingebang.sx playUrl when no ticket is present on clean 200 page", async () => {
+  const capturedUrls = [];
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: createRealStorage(),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      capture: async (url) => {
+        capturedUrls.push(url);
+        return null;
+      },
+    },
+    fetch: async (url) => {
+      if (url.includes("/movie/play/")) {
+        return { ok: true, status: 200, headers: {}, text: () => "<html><body>No ticket here</body></html>" };
+      }
+      return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}' };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    await assert.rejects(
+      () => resolve("m|12|inception-2010-uyknsn||Inception|2010"),
+      (err) => err.code === "unavailable"
+    );
+    assert.deepEqual(capturedUrls, []);
   });
 });
 

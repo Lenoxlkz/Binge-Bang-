@@ -5,6 +5,11 @@ import {
   PROVIDERS,
   SOCIAL_REPO,
   SORTS,
+  STORAGE_CALENDAR_CACHE_KEY,
+  STORAGE_CATALOG_CACHE_KEY,
+  STORAGE_DETAIL_CACHE_KEY,
+  STORAGE_HOME_CACHE_KEY,
+  STORAGE_SEARCH_CACHE_KEY,
   pickText,
 } from "./constants.js";
 import {
@@ -12,13 +17,18 @@ import {
   buildHeaders,
   ensurePlayerEnv,
   getStoredSessionCookie,
+  logInfo,
   mergeSetCookiesFromResponse,
+  storageGetJson,
+  storageRemove,
+  storageSetJson,
 } from "./client.js";
 import {
   decodeRef,
   encodeRef,
   extractIframeUrlFromText,
   extractPlayableUrlFromText,
+  extractTicketFromHtml,
   isPlayResponseBlocked,
   mapCalendarEpisodeToItem,
   mapToKinoItem,
@@ -33,13 +43,28 @@ import {
 } from "./share.js";
 
 const GENRE_SHEET_KEY = "genre_sheet";
-const SCREEN_CACHE_KEY = "bb_screen_home_cache_v2";
+const SCREEN_CACHE_TTL_MS = 5 * 60 * 1000;
+const SCREEN_DATA_TTL_MS = 30 * 60 * 1000;
 const CATALOG_PAGE_LIMIT = 48;
-const CATALOG_MAX_ITEMS = 120;
+const CATALOG_MAX_ITEMS = 96;
 const GRID_CHUNK_SIZE = 48;
-const MAX_CALENDAR_WEEK = 6;
+const MAX_CALENDAR_WEEK = 4;
+const MAX_CALENDAR_DAYS = 24;
+const MAX_CALENDAR_ITEMS_PER_DAY = 8;
 
-function trimItemForState(item) {
+const HEAVY_STATE_KEYS = [
+  "trendingMovies",
+  "trendingTv",
+  "movies4k",
+  "movies4kRef",
+  "searchResults",
+  "catalogItems",
+  "calendarDays",
+  "detail",
+  "homeData",
+];
+
+function trimItemForState(item, { keepBackdrop = true } = {}) {
   if (!item || typeof item !== "object") return null;
   const out = {
     id: item.id,
@@ -49,7 +74,7 @@ function trimItemForState(item) {
   };
   if (item.year) out.year = item.year;
   if (item.poster) out.poster = item.poster;
-  if (item.backdrop) out.backdrop = item.backdrop;
+  if (item.backdrop && (keepBackdrop || !item.poster)) out.backdrop = item.backdrop;
   if (item.rating) out.rating = item.rating;
   if (item.ids) out.ids = item.ids;
   if (Array.isArray(item.genres) && item.genres.length) out.genres = item.genres.slice(0, 2);
@@ -57,6 +82,130 @@ function trimItemForState(item) {
   if (item.calSeason) out.calSeason = item.calSeason;
   if (item.calEpisode) out.calEpisode = item.calEpisode;
   return out;
+}
+
+function compactScreenState(state, patch = {}) {
+  const merged = {
+    ...(state && typeof state === "object" ? state : {}),
+    ...patch,
+  };
+  for (const k of HEAVY_STATE_KEYS) {
+    delete merged[k];
+  }
+  merged.rev = (Number(state?.rev) || 0) + 1;
+  return merged;
+}
+
+function readHomeCache(state) {
+  if (Array.isArray(state?.trendingMovies) || Array.isArray(state?.trendingTv) || Array.isArray(state?.movies4k)) {
+    return {
+      trendingMovies: Array.isArray(state.trendingMovies) ? state.trendingMovies : [],
+      trendingTv: Array.isArray(state.trendingTv) ? state.trendingTv : [],
+      movies4k: Array.isArray(state.movies4k) ? state.movies4k : [],
+      movies4kRef: state.movies4kRef || "list:movie_4k",
+    };
+  }
+  const cached = storageGetJson(STORAGE_HOME_CACHE_KEY);
+  if (cached && typeof cached === "object") {
+    return {
+      trendingMovies: Array.isArray(cached.trendingMovies) ? cached.trendingMovies : [],
+      trendingTv: Array.isArray(cached.trendingTv) ? cached.trendingTv : [],
+      movies4k: Array.isArray(cached.movies4k) ? cached.movies4k : [],
+      movies4kRef: cached.movies4kRef || "list:movie_4k",
+    };
+  }
+  return null;
+}
+
+function writeHomeCache(bundle) {
+  if (!bundle || typeof bundle !== "object") return;
+  storageSetJson(STORAGE_HOME_CACHE_KEY, bundle, { ttlMs: SCREEN_CACHE_TTL_MS });
+}
+
+function readCatalogCache(state) {
+  if (Array.isArray(state?.catalogItems)) {
+    return {
+      kind: state.catKind || "movie",
+      provider: state.catProvider || "",
+      sort: state.catSort || "popularity.desc",
+      genre: state.catGenre || "",
+      items: state.catalogItems,
+    };
+  }
+  const cached = storageGetJson(STORAGE_CATALOG_CACHE_KEY);
+  if (cached && Array.isArray(cached.items)) return cached;
+  return null;
+}
+
+function writeCatalogCache({ kind, provider, sort, genre, items }) {
+  const cleanItems = (Array.isArray(items) ? items : [])
+    .slice(0, CATALOG_MAX_ITEMS)
+    .map((it) => trimItemForState(it, { keepBackdrop: false }))
+    .filter(Boolean);
+  storageSetJson(
+    STORAGE_CATALOG_CACHE_KEY,
+    {
+      kind: kind || "movie",
+      provider: provider || "",
+      sort: sort || "popularity.desc",
+      genre: genre || "",
+      items: cleanItems,
+    },
+    { ttlMs: SCREEN_DATA_TTL_MS }
+  );
+  return cleanItems;
+}
+
+function readCalendarCache(state) {
+  if (Array.isArray(state?.calendarDays)) return state.calendarDays;
+  const cached = storageGetJson(STORAGE_CALENDAR_CACHE_KEY);
+  return Array.isArray(cached) ? cached : [];
+}
+
+function writeCalendarCache(days) {
+  const cleanDays = (Array.isArray(days) ? days : [])
+    .slice(0, MAX_CALENDAR_DAYS)
+    .map((d) => ({
+      isoDate: d.isoDate,
+      date: d.date,
+      items: (Array.isArray(d.items) ? d.items : [])
+        .slice(0, MAX_CALENDAR_ITEMS_PER_DAY)
+        .map((it) => trimItemForState(it, { keepBackdrop: false }))
+        .filter(Boolean),
+    }))
+    .filter((d) => d.items.length > 0);
+  storageSetJson(STORAGE_CALENDAR_CACHE_KEY, cleanDays, { ttlMs: SCREEN_DATA_TTL_MS });
+  return cleanDays;
+}
+
+function readSearchCache(state) {
+  if (Array.isArray(state?.searchResults)) return state.searchResults;
+  const cached = storageGetJson(STORAGE_SEARCH_CACHE_KEY);
+  return Array.isArray(cached) ? cached : [];
+}
+
+function writeSearchCache(items) {
+  const cleanItems = (Array.isArray(items) ? items : [])
+    .slice(0, 15)
+    .map((it) => trimItemForState(it, { keepBackdrop: false }))
+    .filter(Boolean);
+  storageSetJson(STORAGE_SEARCH_CACHE_KEY, cleanItems, { ttlMs: SCREEN_DATA_TTL_MS });
+  return cleanItems;
+}
+
+function readDetailCache(state, routeArgs) {
+  if (state?.detail && typeof state.detail === "object") return state.detail;
+  const cached = storageGetJson(STORAGE_DETAIL_CACHE_KEY);
+  if (!cached || typeof cached !== "object") return null;
+  if (routeArgs?.bbId && cached.id && !String(cached.id).endsWith(`-${routeArgs.bbId}`)) {
+    return null;
+  }
+  return cached;
+}
+
+function writeDetailCache(detail) {
+  if (!detail || typeof detail !== "object") return;
+  storageSetJson(STORAGE_DETAIL_CACHE_KEY, detail, { ttlMs: SCREEN_DATA_TTL_MS });
 }
 
 function buildCardOpenArgs(item) {
@@ -99,15 +248,16 @@ function toScreenCardItem(item) {
   return card;
 }
 
-function mapStateItems(rawList, fallbackKind, limit = 16) {
+function mapStateItems(rawList, fallbackKind, limit = 16, { keepBackdrop = false } = {}) {
   const arr = Array.isArray(rawList) ? rawList : [];
   const out = [];
   const seen = new Set();
-  for (const r of arr) {
-    const item = mapToKinoItem(r, fallbackKind);
+  for (let i = 0; i < arr.length; i++) {
+    const item = mapToKinoItem(arr[i], fallbackKind);
     if (item && !seen.has(item.id)) {
       seen.add(item.id);
-      out.push(trimItemForState(item));
+      const keepHeroBg = keepBackdrop && out.length === 0;
+      out.push(trimItemForState(item, { keepBackdrop: keepHeroBg }));
       if (out.length >= limit) break;
     }
   }
@@ -146,12 +296,12 @@ async function fetchExploreBundle() {
     apiGetJson("/api/discover/movie?page=1&sort=popularity.desc", { referer: `${BASE_URL}/explore`, timeoutMs: 8000 }),
   ]);
 
-  const raw4k = f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 12) : [];
-  const rawPop = recentRes.status === "fulfilled" ? mapStateItems(recentRes.value?.results, "movie", 12) : [];
+  const raw4k = f4kRes.status === "fulfilled" ? mapStateItems(f4kRes.value?.results, "movie", 10, { keepBackdrop: false }) : [];
+  const rawPop = recentRes.status === "fulfilled" ? mapStateItems(recentRes.value?.results, "movie", 10, { keepBackdrop: false }) : [];
 
   return {
-    trendingMovies: movRes.status === "fulfilled" ? mapStateItems(movRes.value?.results, "movie", 14) : [],
-    trendingTv: tvRes.status === "fulfilled" ? mapStateItems(tvRes.value?.results, "series", 14) : [],
+    trendingMovies: movRes.status === "fulfilled" ? mapStateItems(movRes.value?.results, "movie", 12, { keepBackdrop: true }) : [],
+    trendingTv: tvRes.status === "fulfilled" ? mapStateItems(tvRes.value?.results, "series", 12, { keepBackdrop: false }) : [],
     movies4k: raw4k.length > 0 ? raw4k : rawPop,
     movies4kRef: raw4k.length > 0 ? "list:movie_4k" : "discover:movie:popularity.desc",
   };
@@ -174,7 +324,7 @@ async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
     timeoutMs: 10000,
   });
   const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT);
+  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT, { keepBackdrop: false });
   return {
     items,
     hasMore: totalPages > 0 ? Number(page || 1) < totalPages : items.length >= 18,
@@ -199,10 +349,10 @@ async function fetchCalendarDays(week = 0) {
         isoDate: isoDate || titleDate,
         date: titleDate,
         items: (Array.isArray(d?.episodes) ? d.episodes : [])
-          .slice(0, 12)
+          .slice(0, MAX_CALENDAR_ITEMS_PER_DAY)
           .map((ep) => mapCalendarEpisodeToItem(ep, isoDate || titleDate))
           .filter(Boolean)
-          .map(trimItemForState),
+          .map((it) => trimItemForState(it, { keepBackdrop: false })),
       };
     })
     .filter((d) => d.items.length > 0);
@@ -1115,46 +1265,51 @@ export async function screen(ctx = {}) {
   const state = ctx?.state && typeof ctx.state === "object" ? ctx.state : {};
 
   if (routeName === "detail") {
-    let detail = state.detail || null;
+    let detail = readDetailCache(state, routeArgs);
     if (!detail && (routeArgs.bbId || routeArgs.q)) {
       try {
         detail = await fetchDetailByArgs(routeArgs);
       } catch {
         detail = buildFallbackDetailFromArgs(routeArgs);
       }
+      if (detail) writeDetailCache(detail);
     }
     return buildDetailTree({ detail, routeArgs, device, lang, state });
   }
 
-  let nextState = { ...state };
-  if (!nextState.nav && routeArgs.tab) nextState.nav = routeArgs.tab;
+  const nav = state.nav || routeArgs.tab || "explore";
+  let homeBundle = readHomeCache(state);
 
-  if (!nextState.loaded) {
-    let cached = null;
-    try {
-      cached = kino.storage.get(SCREEN_CACHE_KEY);
-    } catch {
-      cached = null;
-    }
-    if (cached && typeof cached === "object") {
-      nextState = { ...cached, ...nextState, loaded: true };
-    } else {
+  if (!state.loaded || !homeBundle) {
+    if (!homeBundle) {
       try {
-        const bundle = await fetchExploreBundle();
-        nextState = { ...nextState, ...bundle, loaded: true };
-        try {
-          kino.storage.set(SCREEN_CACHE_KEY, bundle, { ttlMs: 5 * 60 * 1000 });
-        } catch {
-          // cache optional
-        }
+        homeBundle = await fetchExploreBundle();
+        writeHomeCache(homeBundle);
       } catch {
-        // Muestra estado vacío o recargable sin fallar la pantalla
+        homeBundle = { trendingMovies: [], trendingTv: [], movies4k: [], movies4kRef: "list:movie_4k" };
       }
     }
   }
 
+  const searchResults = readSearchCache(state);
+  const catalogCache = readCatalogCache(state);
+  const catalogItems = catalogCache?.items || [];
+  const calendarDays = readCalendarCache(state);
+
+  const renderData = {
+    ...state,
+    nav,
+    trendingMovies: homeBundle?.trendingMovies || [],
+    trendingTv: homeBundle?.trendingTv || [],
+    movies4k: homeBundle?.movies4k || [],
+    movies4kRef: homeBundle?.movies4kRef || "list:movie_4k",
+    searchResults,
+    catalogItems,
+    calendarDays,
+  };
+
   return buildMainTree({
-    data: nextState,
+    data: renderData,
     loading: false,
     device,
     lang,
@@ -1178,9 +1333,12 @@ export async function screenEvent(event = {}) {
     if (routeName === "detail") {
       try {
         const detail = (await fetchDetailByArgs(routeArgs)) || buildFallbackDetailFromArgs(routeArgs);
-        return { state: { ...state, detail, pendingPlay: null, loaded: true } };
+        if (detail) writeDetailCache(detail);
+        return { state: compactScreenState(state, { pendingPlay: null, loaded: true }) };
       } catch {
-        return { state: { ...state, detail: buildFallbackDetailFromArgs(routeArgs), pendingPlay: null, loaded: true } };
+        const fallbackDetail = buildFallbackDetailFromArgs(routeArgs);
+        if (fallbackDetail) writeDetailCache(fallbackDetail);
+        return { state: compactScreenState(state, { pendingPlay: null, loaded: true }) };
       }
     }
 
@@ -1192,8 +1350,9 @@ export async function screenEvent(event = {}) {
         detail = buildFallbackDetailFromArgs(routeArgs);
       }
       if (detail) {
+        writeDetailCache(detail);
         return {
-          state: { ...state, detail, pendingPlay: null, loaded: true },
+          state: compactScreenState(state, { pendingPlay: null, loaded: true }),
           route: { push: "detail", args: routeArgs },
         };
       }
@@ -1201,26 +1360,19 @@ export async function screenEvent(event = {}) {
 
     try {
       const bundle = await fetchExploreBundle();
-      try {
-        kino.storage.set(SCREEN_CACHE_KEY, bundle, { ttlMs: 5 * 60 * 1000 });
-      } catch {
-        // ignore
-      }
+      writeHomeCache(bundle);
       return {
-        state: {
-          ...state,
+        state: compactScreenState(state, {
           nav: routeArgs.tab || state.nav || "explore",
-          ...bundle,
           loaded: true,
-        },
+        }),
       };
     } catch {
       return {
-        state: {
-          ...state,
+        state: compactScreenState(state, {
           nav: routeArgs.tab || state.nav || "explore",
           loaded: true,
-        },
+        }),
       };
     }
   }
@@ -1250,7 +1402,7 @@ export async function screenEvent(event = {}) {
         };
       }
       return {
-        state: { ...state, pendingPlay: info },
+        state: compactScreenState(state, { pendingPlay: info }),
         dialog: buildVerificationDialog(info, lang, false),
       };
     }
@@ -1280,8 +1432,9 @@ export async function screenEvent(event = {}) {
       mergeSetCookiesFromResponse(playRes);
       const html = playRes.text();
       if (isPlayResponseBlocked(playRes, html)) {
+        logInfo("prepare_play_blocked", { status: playRes.status, slug: info.slug });
         return {
-          state: { ...state, pendingPlay: info },
+          state: compactScreenState(state, { pendingPlay: info }),
           dialog: buildVerificationDialog(info, lang, false),
         };
       }
@@ -1289,13 +1442,13 @@ export async function screenEvent(event = {}) {
     } catch {
       // Si falla la comprobación previa, ofrecemos verificar acceso en la página exacta del video
       return {
-        state: { ...state, pendingPlay: info },
+        state: compactScreenState(state, { pendingPlay: info }),
         dialog: buildVerificationDialog(info, lang, false),
       };
     }
 
     return {
-      state: { ...state, pendingPlay: null },
+      state: compactScreenState(state, { pendingPlay: null }),
       go: {
         [info.goKind]: {
           ref: info.ref,
@@ -1341,7 +1494,7 @@ export async function screenEvent(event = {}) {
 
     if (!outcome.ok) {
       return {
-        state: { ...state, pendingPlay: null },
+        state: compactScreenState(state, { pendingPlay: null }),
         toast: {
           text: pickText("Verificación cancelada.", "Verification cancelled.", lang),
           role: "info",
@@ -1349,9 +1502,19 @@ export async function screenEvent(event = {}) {
       };
     }
 
+    const hasOutcomeTicket = Boolean(extractTicketFromHtml(outcome.html));
+    const hasOutcomeMedia = Boolean(extractPlayableUrlFromText(outcome.html) || extractIframeUrlFromText(outcome.html));
+    logInfo("verify_window_done", {
+      saved: outcome.saved,
+      hasClearance: outcome.hasClearance,
+      pageStillBlocked: outcome.pageStillBlocked,
+      hasOutcomeTicket,
+      hasOutcomeMedia,
+    });
+
     if (outcome.pageStillBlocked && !outcome.hasClearance) {
       return {
-        state: { ...state, pendingPlay: pending },
+        state: compactScreenState(state, { pendingPlay: pending }),
         dialog: buildVerificationDialog(pending, lang, true),
       };
     }
@@ -1369,30 +1532,30 @@ export async function screenEvent(event = {}) {
       mergeSetCookiesFromResponse(recheck);
       const recheckHtml = recheck.text();
       stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
+      logInfo("verify_recheck", {
+        status: recheck.status,
+        stillBlocked,
+        recheckHasTicket: Boolean(extractTicketFromHtml(recheckHtml)),
+      });
       if (!stillBlocked) {
         await ensurePlayerEnv(pending.playUrl);
-      } else if (
-        outcome.saved &&
-        outcome.hasClearance &&
-        !outcome.pageStillBlocked &&
-        (extractPlayableUrlFromText(outcome.html) || extractIframeUrlFromText(outcome.html))
-      ) {
-        // La página ya capturada dentro de la ventana visual contiene un stream o iframe directo
+      } else if (!outcome.pageStillBlocked && (hasOutcomeTicket || hasOutcomeMedia)) {
+        // La ventana visual ya capturó el HTML verificado con bb-ticket o embed y guardó las cookies
         stillBlocked = false;
       }
     } catch {
-      stillBlocked = !outcome.hasClearance;
+      stillBlocked = !outcome.hasClearance && !hasOutcomeTicket && !hasOutcomeMedia;
     }
 
     if (stillBlocked) {
       return {
-        state: { ...state, pendingPlay: pending },
+        state: compactScreenState(state, { pendingPlay: pending }),
         dialog: buildVerificationDialog(pending, lang, true),
       };
     }
 
     return {
-      state: { ...state, pendingPlay: null },
+      state: compactScreenState(state, { pendingPlay: null }),
       go: {
         [pending.goKind || "title"]: {
           ref: pending.ref,
@@ -1416,7 +1579,7 @@ export async function screenEvent(event = {}) {
     const pending = state.pendingPlay;
     if (!pending) return {};
     return {
-      state: { ...state, pendingPlay: null },
+      state: compactScreenState(state, { pendingPlay: null }),
       go: {
         [pending.goKind || "title"]: {
           ref: pending.ref,
@@ -1429,14 +1592,15 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "dismissPendingPlay") {
-    return { state: { ...state, pendingPlay: null } };
+    return { state: compactScreenState(state, { pendingPlay: null }) };
   }
 
   if (name === "reload") {
     try {
       const bundle = await fetchExploreBundle();
+      writeHomeCache(bundle);
       return {
-        state: { ...state, ...bundle, loaded: true },
+        state: compactScreenState(state, { loaded: true }),
       };
     } catch {
       return {
@@ -1454,37 +1618,71 @@ export async function screenEvent(event = {}) {
 
   if (name === "nav") {
     const dest = typeof value === "string" ? value : "explore";
-    const next = { ...state, nav: dest };
+    const patch = { nav: dest };
 
-    if (dest === "catalog" && (!Array.isArray(next.catalogItems) || next.catalogItems.length === 0)) {
-      try {
-        const res = await fetchCatalogResults({
-          kind: next.catKind || "movie",
-          sort: next.catSort || "popularity.desc",
-          genre: next.catGenre || "",
-          provider: next.catProvider || "",
-          page: 1,
-        });
-        next.catalogItems = res.items;
-        next.catalogPage = 1;
-        next.catalogHasMore = res.hasMore;
-      } catch {
-        next.catalogItems = [];
+    if (dest === "catalog") {
+      const cachedCatalog = readCatalogCache(state);
+      const cachedItems = cachedCatalog?.items || [];
+      const currentKind = state.catKind || "movie";
+      const currentProvider = state.catProvider || "";
+      const currentSort = state.catSort || "popularity.desc";
+      const currentGenre = state.catGenre || "";
+      const filterMatch =
+        cachedCatalog &&
+        cachedCatalog.kind === currentKind &&
+        cachedCatalog.provider === currentProvider &&
+        cachedCatalog.sort === currentSort &&
+        cachedCatalog.genre === currentGenre;
+
+      if (cachedItems.length === 0 || !filterMatch) {
+        try {
+          const res = await fetchCatalogResults({
+            kind: currentKind,
+            sort: currentSort,
+            genre: currentGenre,
+            provider: currentProvider,
+            page: 1,
+          });
+          const saved = writeCatalogCache({
+            kind: currentKind,
+            provider: currentProvider,
+            sort: currentSort,
+            genre: currentGenre,
+            items: res.items,
+          });
+          patch.catalogPage = 1;
+          patch.catalogHasMore = res.hasMore && saved.length < CATALOG_MAX_ITEMS;
+        } catch {
+          writeCatalogCache({
+            kind: currentKind,
+            provider: currentProvider,
+            sort: currentSort,
+            genre: currentGenre,
+            items: [],
+          });
+          patch.catalogPage = 1;
+          patch.catalogHasMore = false;
+        }
       }
     }
 
-    if (dest === "calendar" && (!Array.isArray(next.calendarDays) || next.calendarDays.length === 0)) {
-      try {
-        const cal = await fetchCalendarDays(0);
-        next.calendarDays = cal.days;
-        next.calendarWeek = cal.week;
-        next.calendarHasMore = cal.hasMore;
-      } catch {
-        next.calendarDays = [];
+    if (dest === "calendar") {
+      const cachedCalendar = readCalendarCache(state);
+      if (cachedCalendar.length === 0) {
+        try {
+          const cal = await fetchCalendarDays(0);
+          writeCalendarCache(cal.days);
+          patch.calendarWeek = cal.week;
+          patch.calendarHasMore = cal.hasMore;
+        } catch {
+          writeCalendarCache([]);
+          patch.calendarWeek = 0;
+          patch.calendarHasMore = false;
+        }
       }
     }
 
-    return { state: next };
+    return { state: compactScreenState(state, patch) };
   }
 
   if (name === "submitSearch") {
@@ -1492,7 +1690,8 @@ export async function screenEvent(event = {}) {
       (typeof value === "string" ? value : state.inputs?.explore_search_input) || ""
     ).trim();
     if (!qText) {
-      return { state: { ...state, searchResults: [], searchEmpty: false } };
+      storageRemove(STORAGE_SEARCH_CACHE_KEY);
+      return { state: compactScreenState(state, { searchEmpty: false }) };
     }
     try {
       const res = await apiGetJson(`/api/search/multi?query=${encodeURIComponent(qText)}&page=1`, {
@@ -1500,13 +1699,12 @@ export async function screenEvent(event = {}) {
         referer: `${BASE_URL}/`,
         timeoutMs: 10000,
       });
-      const items = mapStateItems(res?.results, "movie", 15);
+      const items = mapStateItems(res?.results, "movie", 15, { keepBackdrop: false });
+      const saved = writeSearchCache(items);
       return {
-        state: {
-          ...state,
-          searchResults: items,
-          searchEmpty: items.length === 0,
-        },
+        state: compactScreenState(state, {
+          searchEmpty: saved.length === 0,
+        }),
       };
     } catch {
       return {
@@ -1519,9 +1717,10 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "clearSearch") {
+    storageRemove(STORAGE_SEARCH_CACHE_KEY);
     return {
       ui: [{ clear: "explore_search_input" }],
-      state: { ...state, searchResults: [], searchEmpty: false },
+      state: compactScreenState(state, { searchEmpty: false }),
     };
   }
 
@@ -1540,29 +1739,33 @@ export async function screenEvent(event = {}) {
         provider: catProvider,
         page: 1,
       });
+      const saved = writeCatalogCache({
+        kind: catKind,
+        provider: catProvider,
+        sort: catSort,
+        genre: catGenre,
+        items: res.items,
+      });
       return {
-        state: {
-          ...state,
+        state: compactScreenState(state, {
           nav: "catalog",
           catKind,
           catProvider,
           catSort,
           catGenre,
-          catalogItems: res.items,
           catalogPage: 1,
-          catalogHasMore: res.hasMore,
-        },
+          catalogHasMore: res.hasMore && saved.length < CATALOG_MAX_ITEMS,
+        }),
       };
     } catch {
       return {
-        state: {
-          ...state,
+        state: compactScreenState(state, {
           nav: "catalog",
           catKind,
           catProvider,
           catSort,
           catGenre,
-        },
+        }),
         toast: {
           text: pickText("No se pudo actualizar el catálogo.", "Could not refresh catalog.", lang),
           role: "warning",
@@ -1572,10 +1775,10 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "loadMoreCatalog") {
-    const existing = Array.isArray(state.catalogItems) ? state.catalogItems : [];
+    const existing = readCatalogCache(state)?.items || [];
     if (state.catalogHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
       return {
-        state: { ...state, catalogHasMore: false },
+        state: compactScreenState(state, { catalogHasMore: false }),
         toast: {
           text: pickText("No hay más que mostrar.", "No more to show.", lang),
           role: "info",
@@ -1593,15 +1796,19 @@ export async function screenEvent(event = {}) {
       });
       const seenIds = new Set(existing.map((it) => it.id));
       const added = res.items.filter((it) => it && !seenIds.has(it.id));
-      const merged = [...existing, ...added].slice(0, CATALOG_MAX_ITEMS);
+      const merged = writeCatalogCache({
+        kind: state.catKind || "movie",
+        provider: state.catProvider || "",
+        sort: state.catSort || "popularity.desc",
+        genre: state.catGenre || "",
+        items: [...existing, ...added],
+      });
       const catalogHasMore = added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS;
       return {
-        state: {
-          ...state,
-          catalogItems: merged,
+        state: compactScreenState(state, {
           catalogPage: nextPage,
           catalogHasMore,
-        },
+        }),
         ...(!catalogHasMore
           ? {
               toast: {
@@ -1623,24 +1830,22 @@ export async function screenEvent(event = {}) {
 
   if (name === "filterGenres") {
     return {
-      state: {
-        ...state,
+      state: compactScreenState(state, {
         genreFilter: typeof value === "string" ? value : "",
-      },
+      }),
     };
   }
 
   if (name === "loadCalendar") {
     try {
       const cal = await fetchCalendarDays(0);
+      writeCalendarCache(cal.days);
       return {
-        state: {
-          ...state,
+        state: compactScreenState(state, {
           nav: "calendar",
-          calendarDays: cal.days,
           calendarWeek: cal.week,
           calendarHasMore: cal.hasMore,
-        },
+        }),
       };
     } catch {
       return {
@@ -1653,11 +1858,11 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "loadMoreCalendar") {
-    const existing = Array.isArray(state.calendarDays) ? state.calendarDays : [];
+    const existing = readCalendarCache(state);
     const currentWeek = Number(state.calendarWeek) || 0;
-    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK) {
+    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK || existing.length >= MAX_CALENDAR_DAYS) {
       return {
-        state: { ...state, calendarHasMore: false },
+        state: compactScreenState(state, { calendarHasMore: false }),
         toast: {
           text: pickText("No hay más que mostrar.", "No more to show.", lang),
           role: "info",
@@ -1674,16 +1879,14 @@ export async function screenEvent(event = {}) {
         if (key) seenDates.add(key);
         return Array.isArray(d?.items) && d.items.length > 0;
       });
-      const merged = [...existing, ...addedDays].slice(0, 35);
+      const merged = writeCalendarCache([...existing, ...addedDays]);
       const calendarHasMore =
-        addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK;
+        addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK && merged.length < MAX_CALENDAR_DAYS;
       return {
-        state: {
-          ...state,
-          calendarDays: merged,
+        state: compactScreenState(state, {
           calendarWeek: cal.week,
           calendarHasMore,
-        },
+        }),
         ...(!calendarHasMore
           ? {
               toast: {
@@ -1696,7 +1899,7 @@ export async function screenEvent(event = {}) {
     } catch (err) {
       if (err?.code === "not_found") {
         return {
-          state: { ...state, calendarHasMore: false },
+          state: compactScreenState(state, { calendarHasMore: false }),
           toast: {
             text: pickText("No hay más que mostrar.", "No more to show.", lang),
             role: "info",
@@ -1704,7 +1907,7 @@ export async function screenEvent(event = {}) {
         };
       }
       return {
-        state: { ...state, calendarHasMore: false },
+        state: compactScreenState(state, { calendarHasMore: false }),
         toast: {
           text: pickText(
             "No hay más que mostrar por el momento.",
@@ -1719,10 +1922,9 @@ export async function screenEvent(event = {}) {
 
   if (name === "settingsUpdated") {
     return {
-      state: {
-        ...state,
+      state: compactScreenState(state, {
         noticeText: pickText("Preferencias guardadas.", "Preferences saved.", lang),
-      },
+      }),
     };
   }
 
@@ -1740,7 +1942,7 @@ export async function screenEvent(event = {}) {
     }
     const defaultText = buildDefaultShareText(shareTarget, lang);
     return {
-      state: { ...state, shareTarget },
+      state: compactScreenState(state, { shareTarget }),
       ui: [
         { set: { key: "share_text", value: defaultText } },
         { open: SHARE_SHEET_KEY },

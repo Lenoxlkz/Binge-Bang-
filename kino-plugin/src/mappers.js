@@ -288,48 +288,81 @@ export function extractSearchTokenFromHtml(html) {
   return m2 && m2[1] ? m2[1] : "";
 }
 
+function isDirectMediaUrl(url) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return false;
+  if (/\.html?(?:\?|$)/i.test(url)) return false;
+  return (
+    /\.(?:m3u8|mpd|mp4)(?:\?|$)/i.test(url) ||
+    /\/hls\//i.test(url) ||
+    /\/stream(?:\?|\/|$)/i.test(url) ||
+    /master\.txt(?:\?|$)/i.test(url) ||
+    /workers\.dev\/[^\s"'`<>\\]+\.txt(?:\?|$)/i.test(url)
+  );
+}
+
 export function extractPlayableUrlFromText(text) {
   if (!text || typeof text !== "string") return "";
   const trimmed = text.trim();
-  if (trimmed.startsWith("https://") && (trimmed.includes(".m3u8") || trimmed.includes(".mp4") || trimmed.includes("/stream"))) {
+  if (trimmed.startsWith("https://") && !trimmed.includes("\n") && isDirectMediaUrl(trimmed.split(/\s+/)[0])) {
     return trimmed.split(/\s+/)[0];
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
       const data = JSON.parse(trimmed);
       const candidates = [
-        data?.url,
         data?.stream,
-        data?.file,
-        data?.playlist,
         data?.hls,
+        data?.playlist,
+        data?.file,
+        data?.url,
         data?.src,
         data?.source?.url,
+        data?.data?.url,
+        data?.data?.stream,
         Array.isArray(data?.sources) ? data.sources[0]?.url || data.sources[0]?.file : null,
       ];
       for (const c of candidates) {
-        if (typeof c === "string" && c.startsWith("https://")) return c;
+        if (typeof c === "string" && isDirectMediaUrl(c)) return c;
       }
     } catch {
       // fall through to regex scan
     }
   }
-  const m = /https:\/\/[^\s"'`<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"'`<>\\]*)?/i.exec(text);
-  return m ? m[0] : "";
+  const m =
+    /https:\/\/[^\s"'`<>\\]+(?:\.(?:m3u8|mpd|mp4)|master\.txt|workers\.dev\/[^\s"'`<>\\]+\.txt)(?:\?[^\s"'`<>\\]*)?/i.exec(
+      text
+    );
+  return m && !/\.html?(?:\?|$)/i.test(m[0]) ? m[0] : "";
 }
 
 export function extractIframeUrlFromText(text) {
   if (!text || typeof text !== "string") return "";
-  try {
-    const data = JSON.parse(text);
-    const candidates = [data?.embed, data?.iframe, data?.url, data?.redirect];
-    for (const c of candidates) {
-      if (typeof c === "string" && c.startsWith("https://") && !c.includes(".m3u8") && !c.includes(".mp4")) {
-        return c;
+  const trimmed = text.trim();
+  if (trimmed.startsWith("https://") && !trimmed.includes("\n") && !isDirectMediaUrl(trimmed.split(/\s+/)[0])) {
+    return trimmed.split(/\s+/)[0];
+  }
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const data = JSON.parse(trimmed);
+      const candidates = [
+        data?.embed,
+        data?.iframe,
+        data?.player,
+        data?.url,
+        data?.redirect,
+        data?.link,
+        data?.data?.embed,
+        data?.data?.iframe,
+        data?.data?.url,
+      ];
+      for (const c of candidates) {
+        if (typeof c === "string" && c.startsWith("https://") && !isDirectMediaUrl(c)) {
+          return c;
+        }
       }
+    } catch {
+      // plain html/text
     }
-  } catch {
-    // plain html/text
   }
   const m = /<iframe[^>]+src=["'](https:\/\/[^"']+)["']/i.exec(text);
   return m ? m[1] : "";

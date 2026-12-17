@@ -15,6 +15,14 @@ function withMockKino(mockKino, fn) {
     });
 }
 
+function createRealStorage(map = new Map()) {
+  return {
+    get: (k) => map.get(k),
+    set: (k, v) => map.set(k, String(v)),
+    remove: (k) => map.delete(k),
+  };
+}
+
 function createSampleState() {
   return {
     loaded: true,
@@ -41,11 +49,7 @@ test("screen builds valid trees across phone, TV, EN, and detail without dropped
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg) => Object.assign(new Error(msg), { code }),
     fetch: async () => ({ ok: false, status: 500, headers: {}, text: () => "" }),
   };
@@ -83,7 +87,7 @@ test("screen builds valid trees across phone, TV, EN, and detail without dropped
 });
 
 test("screenEvent handles filterGenres, openShare, and back cleanly", async () => {
-  await withMockKino({ lang: "es-CO", storage: { get: () => null, set: () => {}, delete: () => {} } }, async () => {
+  await withMockKino({ lang: "es-CO", storage: createRealStorage() }, async () => {
     const filterAns = await screenEvent({
       name: "filterGenres",
       value: "ciencia",
@@ -112,11 +116,7 @@ test("settings actions verifyAccess and clearSession manage visualBrowser withou
   let openedOpts = null;
   const mockKino = {
     lang: "es-CO",
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     visualBrowser: {
       available: true,
@@ -148,13 +148,14 @@ test("settings actions verifyAccess and clearSession manage visualBrowser withou
   });
 });
 
-test("loadMoreCatalog appends and renders more than 18 items without drops", async () => {
+test("loadMoreCatalog loads up to 96 items in storage while keeping screen state under 4KB and nav responsive", async () => {
   const storageMap = new Map();
   const mkPage = (offset) =>
     Array.from({ length: 24 }, (_, idx) => ({
       id: offset + idx + 1,
       title: `Movie ${offset + idx + 1}`,
       poster_path: `/poster_${offset + idx + 1}.jpg`,
+      backdrop_path: `/bg_${offset + idx + 1}.jpg`,
       release_date: "2026-01-01",
       play_url: `/movie/play/movie-${offset + idx + 1}`,
     }));
@@ -162,54 +163,94 @@ test("loadMoreCatalog appends and renders more than 18 items without drops", asy
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg) => Object.assign(new Error(msg), { code }),
-    fetch: async (url) => ({
-      ok: true,
-      status: 200,
-      headers: {},
-      text: () => "",
-      json: () => ({
-        page: url.includes("page=2") ? 2 : 1,
-        total_pages: 5,
-        results: url.includes("page=2") ? mkPage(100) : mkPage(0),
-      }),
-    }),
+    fetch: async (url) => {
+      if (url.includes("/api/tv/calendar")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "",
+          json: () => ({
+            ok: true,
+            week: 0,
+            has_more: false,
+            days: [
+              {
+                date: "2026-12-16",
+                label: "Today",
+                episodes: [
+                  {
+                    episode_id: 1,
+                    show_id: 901,
+                    show_name: "Series X",
+                    show_backdrop: "/x.jpg",
+                    show_url: "/tv/watch/series-x",
+                    season: 1,
+                    episode: 2,
+                  },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      const m = /page=(\d+)/.exec(url);
+      const pageNum = m ? Number(m[1]) : 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        text: () => "",
+        json: () => ({
+          page: pageNum,
+          total_pages: 5,
+          results: mkPage((pageNum - 1) * 100),
+        }),
+      };
+    },
   };
 
   await withMockKino(mockKino, async () => {
-    const first = await screenEvent({
-      name: "loadCatalog",
-      state: { ...createSampleState(), nav: "catalog" },
-      lang: "es-CO",
-    });
-    assert.equal(first.state.catalogItems.length, 24);
+    let cur = { nav: "explore" };
+    cur = (await screenEvent({ name: "open", state: cur, lang: "es-CO" })).state;
+    cur = (await screenEvent({ name: "loadCatalog", state: cur, lang: "es-CO" })).state;
+    for (let p = 2; p <= 4; p++) {
+      cur = (await screenEvent({ name: "loadMoreCatalog", state: cur, lang: "es-CO" })).state;
+    }
 
-    const more = await screenEvent({
-      name: "loadMoreCatalog",
-      state: first.state,
-      lang: "es-CO",
-    });
-    assert.equal(more.state.catalogItems.length, 48);
+    const stateBytes = Buffer.byteLength(JSON.stringify(cur), "utf8");
+    assert.ok(stateBytes < 4096, `Expected compact state < 4KB, got ${stateBytes}`);
+    assert.equal(cur.catalogItems, undefined);
 
     const rawTree = await screen({
       ...fakeScreenContext({ device: "phone", lang: "es" }),
-      state: more.state,
+      state: cur,
     });
     const checked = checkScreenTree(rawTree, "es", WIDGETS, { apiVersion: 20 });
     assert.ok(checked.tree !== null);
     const realDrops = checked.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar"));
     assert.deepEqual(realDrops, []);
-    const grid = rawTree.body.children.find((n) => n.type === "titleGrid");
-    assert.equal(grid.items.length, 48);
+    const grids = rawTree.body.children.filter((n) => n.type === "titleGrid");
+    const totalRendered = grids.reduce((acc, g) => acc + g.items.length, 0);
+    assert.equal(totalRendered, 96);
+
+    // Switching to calendar & back to catalog works without freeze or data loss
+    const toCal = await screenEvent({ name: "nav", value: "calendar", state: cur, lang: "es-CO" });
+    assert.equal(toCal.state.nav, "calendar");
+    assert.ok(Buffer.byteLength(JSON.stringify(toCal.state), "utf8") < 4096);
+    const backCat = await screenEvent({ name: "nav", value: "catalog", state: toCal.state, lang: "es-CO" });
+    assert.equal(backCat.state.nav, "catalog");
+    const catTreeAgain = await screen({ ...fakeScreenContext({ device: "phone", lang: "es" }), state: backCat.state });
+    const totalAfterSwitch = catTreeAgain.body.children
+      .filter((n) => n.type === "titleGrid")
+      .reduce((acc, g) => acc + g.items.length, 0);
+    assert.equal(totalAfterSwitch, 96);
   });
 });
 
-test("preparePlay prompts exact video URL verification, saves cookies + UA, and proceeds to playback", async () => {
+test("preparePlay prompts exact video URL verification, saves cookies + UA + bb-ticket HTML, and proceeds to playback even if OkHttp recheck hits TLS gate", async () => {
   const storageMap = new Map();
   let seenVbUrl = "";
   let passedCf = false;
@@ -219,11 +260,7 @@ test("preparePlay prompts exact video URL verification, saves cookies + UA, and 
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     visualBrowser: {
       available: true,
@@ -232,8 +269,10 @@ test("preparePlay prompts exact video URL verification, saves cookies + UA, and 
         passedCf = true;
         return {
           status: "done",
+          finalUrl: opts.url,
           userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
           cookies: { cf_clearance: "cf_pass_xyz", bb_session: "bb_ok_999" },
+          html: '<html><head><meta name="bb-ticket" content="tkt_visual_browser_1234567890"></head><body>Player</body></html>',
         };
       },
     },
@@ -246,11 +285,12 @@ test("preparePlay prompts exact video URL verification, saves cookies + UA, and 
       if (!passedCf) {
         return { ok: false, status: 403, headers: {}, text: () => "<html>Just a moment...</html>" };
       }
+      // Simulates OkHttp TLS fingerprint getting 403 while visualBrowser HTML already has bb-ticket
       return {
-        ok: true,
-        status: 200,
+        ok: false,
+        status: 403,
         headers: {},
-        text: () => '<meta name="bb-ticket" content="tkt_abcdefghijklmnopqrstuvwxyz">',
+        text: () => "<html>Just a moment...</html>",
       };
     },
   };
@@ -278,6 +318,8 @@ test("preparePlay prompts exact video URL verification, saves cookies + UA, and 
     assert.ok(lastFetchCookie.includes("cf_clearance=cf_pass_xyz"));
     assert.ok(verifyAns.go?.play);
     assert.equal(verifyAns.go.play.id, "m-12");
+    assert.ok(typeof storageMap.get("bb_verified_play_page_v1") === "string");
+    assert.ok(storageMap.get("bb_verified_play_page_v1").includes("tkt_visual_browser_1234567890"));
   });
 });
 
@@ -286,11 +328,7 @@ test("calendar nav maps episode images cleanly without drops", async () => {
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg) => Object.assign(new Error(msg), { code }),
     fetch: async () => ({
       ok: true,
@@ -330,28 +368,25 @@ test("calendar nav maps episode images cleanly without drops", async () => {
       state: createSampleState(),
       lang: "es-CO",
     });
-    assert.equal(calAns.state.calendarDays[0].items[0].poster, "https://image.tmdb.org/t/p/w500/mGFtH5pUXDd4hSXUfl8HnHlRWJV.jpg");
     const rawTree = await screen({
       ...fakeScreenContext({ device: "phone", lang: "es" }),
       state: calAns.state,
     });
+    const calRail = rawTree.body.children.find((n) => n.key === "cal_day_0");
+    assert.equal(calRail.items[0].poster, "https://image.tmdb.org/t/p/w500/mGFtH5pUXDd4hSXUfl8HnHlRWJV.jpg");
     const checked = checkScreenTree(rawTree, "es", WIDGETS, { apiVersion: 20 });
     const realDrops = checked.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar"));
     assert.deepEqual(realDrops, []);
   });
 });
 
-test("calendar stops on has_more:false, disables button with No hay más que mostrar, and blocks reckless extra requests", async () => {
+test("calendar stops on has_more:false, keeps state under 4KB, allows tab switch, and blocks reckless extra requests", async () => {
   const storageMap = new Map();
   let fetchCount = 0;
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg) => Object.assign(new Error(msg), { code }),
     fetch: async (url) => {
       fetchCount++;
@@ -393,7 +428,8 @@ test("calendar stops on has_more:false, disables button with No hay más que mos
     assert.equal(w0.state.calendarHasMore, true);
 
     const w1 = await screenEvent({ name: "loadMoreCalendar", state: w0.state, lang: "es-CO" });
-    assert.equal(w1.state.calendarDays.length, 2);
+    assert.equal(w1.state.calendarDays, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(w1.state), "utf8") < 4096);
     assert.equal(w1.state.calendarHasMore, false);
     assert.equal(w1.toast.text, "No hay más que mostrar.");
 
@@ -402,10 +438,18 @@ test("calendar stops on has_more:false, disables button with No hay más que mos
     assert.equal(fetchCount, fetchesBeforeRecklessTap);
     assert.equal(recklessTap.toast.text, "No hay más que mostrar.");
 
-    const tree = await screen({ ...fakeScreenContext({ device: "phone", lang: "es" }), state: w1.state });
+    // Switching tabs to explore and back keeps calendar responsive
+    const toExplore = await screenEvent({ name: "nav", value: "explore", state: w1.state, lang: "es-CO" });
+    assert.equal(toExplore.state.nav, "explore");
+    const backCal = await screenEvent({ name: "nav", value: "calendar", state: toExplore.state, lang: "es-CO" });
+    assert.equal(backCal.state.nav, "calendar");
+
+    const tree = await screen({ ...fakeScreenContext({ device: "phone", lang: "es" }), state: backCal.state });
     const checked = checkScreenTree(tree, "es", WIDGETS, { apiVersion: 20 });
     const realDrops = checked.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar"));
     assert.deepEqual(realDrops, []);
+    const rails = tree.body.children.filter((n) => n.type === "titleRail");
+    assert.equal(rails.length, 2);
     const banner = tree.body.children.find((n) => n.key === "calendar_end_banner");
     const doneBtn = tree.body.children.find((n) => n.key === "calendar_load_more_done");
     assert.equal(banner.text, "No hay más que mostrar.");
@@ -419,11 +463,7 @@ test("verifyPendingPlay rejects early Done tap when visualBrowser HTML is still 
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
-    storage: {
-      get: (k) => storageMap.get(k),
-      set: (k, v) => storageMap.set(k, v),
-      delete: (k) => storageMap.delete(k),
-    },
+    storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
     visualBrowser: {
       available: true,

@@ -2,6 +2,13 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.4] - 2026-12-16
+
+### Fixed
+- **64 KiB Screen State Overflow / Tab Lockout**: Moved large Explore, Catalog (up to 96 items), Calendar (up to 4 weeks), Search, and Detail arrays out of Kino `screen` `state` into JSON-serialized `kino.storage`, keeping `state` under 1 KB so tapping **Cargar más** in Calendar or Catalog never freezes tab navigation (`NavigationBar`).
+- **Real `kino.storage` String Serialization & `.remove()`**: Fixed `kino.storage.set` storing raw JS objects as `"[object Object]"` (`bb_verified_play_page_v1`, TMDB ID map, screen caches) by serializing with `JSON.stringify`/`JSON.parse`, condensed verified player HTML under 28 KB, and fixed `clearStoredSession()` calling non-existent `.delete()` instead of `.remove()`.
+- **Playback Resolution & Timeout Prevention (`resolve()`)**: Eliminated the 20 s cookieless `kino.browser.capture(playUrl)` fallback hang on `bingebang.sx`, sent bare `GET /api/player/sources` first before falling back to query params, added probing/HLS support for `workers.dev/*.txt` manifests, recognized `bb-ticket` inside verified Visual Browser HTML even when OkHttp recheck gets 403, and added `kino.log()` playback diagnostics.
+
 ## [1.0.3] - 2026-12-16
 
 ### Fixed
