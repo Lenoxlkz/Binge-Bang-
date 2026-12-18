@@ -15,8 +15,10 @@ import {
   getEffectiveUserAgent,
   getSearchToken,
   getStoredSessionCookie,
+  getStoredSessionUserAgent,
   getVerifiedPlayHtml,
   getVerifiedPlayTicket,
+  isWebViewUserAgent,
   logInfo,
   lookupTmdbId,
   mergeCapturedSession,
@@ -926,22 +928,54 @@ const PLAY_CAPTURE_ALSO_MATCH = [
   "bingeapi\\.st",
 ];
 
+function hasPlayableCaptureMedia(cap) {
+  return (
+    Array.isArray(cap?.media) &&
+    cap.media.some((m) => typeof m?.url === "string" && !/\.txt(?:\?|$)/i.test(m.url))
+  );
+}
+
+function hasCapturedPlayerApiCall(cap) {
+  return (
+    Array.isArray(cap?.requests) &&
+    cap.requests.some(
+      (r) => typeof r?.url === "string" && /\/api\/player\/(?:sources|resolve)\b/i.test(r.url)
+    )
+  );
+}
+
+function hasCapturedChallengeTraffic(cap) {
+  return (
+    Array.isArray(cap?.requests) &&
+    cap.requests.some(
+      (r) =>
+        typeof r?.url === "string" &&
+        /cdn-cgi\/challenge|challenges\.cloudflare\.com/i.test(r.url)
+    )
+  );
+}
+
 async function capturePlayPageSession(playUrl, streamUa) {
   const match =
     kino.browser?.captureAll === true
       ? `${STREAM_MATCH_RE}|/api/player/resolve`
       : STREAM_MATCH_RE;
-  let cap = await captureUrlWithHints(playUrl, `${BASE_URL}/`, streamUa, {
+  const storedUa = getStoredSessionUserAgent();
+  const startCleanWebView = !storedUa || isWebViewUserAgent(storedUa);
+
+  let cap = await captureUrlWithHints(playUrl, `${BASE_URL}/`, startCleanWebView ? "" : streamUa, {
     match,
     alsoMatch: PLAY_CAPTURE_ALSO_MATCH,
-    timeoutMs: 15000,
+    timeoutMs: startCleanWebView ? 12000 : 9000,
     returnCookiesOnTimeout: true,
+    omitStoredAuthHeaders: startCleanWebView,
   });
   mergeCapturedSession(cap);
   let capTicket = extractTicketFromCapturedRequests(cap?.requests);
   let capEmbedUrl = findCapturedEmbedUrl(cap?.requests);
   logInfo("capture_play_done", {
     pass: 1,
+    cleanStart: startCleanWebView,
     timedOut: Boolean(cap?.timedOut),
     media: Array.isArray(cap?.media) ? cap.media.length : 0,
     reqs: Array.isArray(cap?.requests) ? cap.requests.length : 0,
@@ -951,20 +985,26 @@ async function capturePlayPageSession(playUrl, streamUa) {
     hasEmbed: Boolean(capEmbedUrl),
   });
 
-  if (
+  const p1NoResult =
     !capTicket &&
     !capEmbedUrl &&
-    (!Array.isArray(cap?.media) || cap.media.length === 0) &&
-    (!Array.isArray(cap?.requests) || cap.requests.length === 0) &&
+    !hasPlayableCaptureMedia(cap) &&
+    !hasCapturedPlayerApiCall(cap);
+  const p1SawChallenge = hasCapturedChallengeTraffic(cap);
+  const shouldRetryClean =
+    p1NoResult &&
     kino.browser?.captureAll === true &&
-    getStoredSessionCookie()
-  ) {
+    getStoredSessionCookie() &&
+    (!startCleanWebView || p1SawChallenge);
+
+  if (shouldRetryClean) {
     const cap2 = await captureUrlWithHints(playUrl, `${BASE_URL}/`, "", {
       match,
       alsoMatch: PLAY_CAPTURE_ALSO_MATCH,
-      timeoutMs: 12000,
+      timeoutMs: 10000,
       returnCookiesOnTimeout: true,
       omitStoredAuthHeaders: true,
+      withCookieWait: p1SawChallenge,
     });
     if (cap2) {
       mergeCapturedSession(cap2);
@@ -980,7 +1020,13 @@ async function capturePlayPageSession(playUrl, streamUa) {
         hasTicket: Boolean(t2),
         hasEmbed: Boolean(e2),
       });
-      if (t2 || e2 || (cap2.media && cap2.media.length > 0) || (cap2.requests && cap2.requests.length > 0)) {
+      if (
+        t2 ||
+        e2 ||
+        hasPlayableCaptureMedia(cap2) ||
+        hasCapturedPlayerApiCall(cap2) ||
+        (cap2.requests && cap2.requests.length > 0 && (!cap?.requests || cap.requests.length === 0))
+      ) {
         cap = cap2;
         capTicket = t2;
         capEmbedUrl = e2;
@@ -991,7 +1037,13 @@ async function capturePlayPageSession(playUrl, streamUa) {
   if (capTicket) {
     saveVerifiedPlayTicket(playUrl, capTicket);
   }
-  return { cap, capTicket, capEmbedUrl };
+  const capBlocked =
+    !capTicket &&
+    !capEmbedUrl &&
+    !hasPlayableCaptureMedia(cap) &&
+    !hasCapturedPlayerApiCall(cap) &&
+    hasCapturedChallengeTraffic(cap);
+  return { cap, capTicket, capEmbedUrl, capBlocked };
 }
 
 async function resolveLazyServerRef(decoded) {
@@ -1014,8 +1066,8 @@ async function resolveLazyServerRef(decoded) {
       logInfo("lazy_blocked", { status: pageRes.status, cached: false });
       throw kino.error("auth_required", "turnstile_gate", {
         userMessage: pickText(
-          "El servidor pidió verificación de acceso. Reproduce desde BingeBang para verificar el video.",
-          "Access verification requested. Start playback from BingeBang to verify this video."
+          "El servidor pidió verificación de acceso. Ve a Ajustes en BingeBang para verificar y guardar tus cookies.",
+          "Access verification requested. Go to BingeBang Settings to verify and save your cookies."
         ),
       });
     }
@@ -1113,14 +1165,14 @@ async function resolveBingeApiRef(decoded) {
   try {
     cap = await captureUrlWithHints(embedUrl, `${BASE_URL}/`, "", {
       withCookieWait: false,
-      timeoutMs: 16000,
+      timeoutMs: 12000,
       returnCookiesOnTimeout: true,
     });
   } catch (err) {
     if (err?.code === "blocked" && kino.browser.captureAll === true) {
       cap = await captureUrlWithHints(embedUrl, `${BASE_URL}/`, "", {
         withCookieWait: true,
-        timeoutMs: 16000,
+        timeoutMs: 12000,
         returnCookiesOnTimeout: true,
       });
     } else {
@@ -1259,17 +1311,26 @@ export async function resolve(ref) {
   if (playBlocked) {
     const cachedHtml = getVerifiedPlayHtml(playUrl);
     if (!cachedHtml) {
-      logInfo("resolve_blocked", { status: playRes.status, cached: false });
-      // Nunca usar el navegador oculto para saltar Turnstile
-      throw kino.error("auth_required", "turnstile_gate", {
-        userMessage: pickText(
-          "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
-          "Access verification required. Open this title inside BingeBang to verify this video."
-        ),
-      });
+      const storedUa = getStoredSessionUserAgent();
+      const canRecoverViaWebView =
+        Boolean(getStoredSessionCookie()) &&
+        typeof kino.browser?.capture === "function" &&
+        (!storedUa || isWebViewUserAgent(storedUa));
+      if (!canRecoverViaWebView) {
+        logInfo("resolve_blocked", { status: playRes.status, cached: false });
+        // Nunca usar el navegador oculto sin verificación previa para saltar Turnstile
+        throw kino.error("auth_required", "turnstile_gate", {
+          userMessage: pickText(
+            "Se requiere verificación de acceso. Ve a Ajustes en BingeBang para verificar y guardar tus cookies.",
+            "Access verification required. Go to BingeBang Settings to verify and save your cookies."
+          ),
+        });
+      }
+      logInfo("resolve_blocked_webview_try", { status: playRes.status });
+    } else {
+      html = cachedHtml;
+      usedCachedHtml = true;
     }
-    html = cachedHtml;
-    usedCachedHtml = true;
   }
 
   let ticket = extractTicketFromHtml(html) || getVerifiedPlayTicket(playUrl);
@@ -1470,14 +1531,16 @@ export async function resolve(ref) {
     }
   }
 
+  let captureSawBlock = false;
   if (
     !primaryStream &&
     typeof kino.browser?.capture === "function" &&
-    (!sourcesOk || (usedCachedHtml && !ticket))
+    (!sourcesOk || (usedCachedHtml && !ticket) || (playBlocked && !usedCachedHtml))
   ) {
     try {
       logInfo("resolve_play_capture", { kind: mediaKind, playBlocked, sourcesStatus, hasTicket: Boolean(ticket) });
-      const { cap, capTicket, capEmbedUrl } = await capturePlayPageSession(playUrl, streamUa);
+      const { cap, capTicket, capEmbedUrl, capBlocked } = await capturePlayPageSession(playUrl, streamUa);
+      captureSawBlock = Boolean(capBlocked);
       streamUa = getEffectiveUserAgent();
       const capStream = await selectBestCapturedStream(cap, cap?.finalUrl || playUrl, cap?.userAgent || streamUa);
       if (capStream) {
@@ -1494,7 +1557,7 @@ export async function resolve(ref) {
         try {
           logInfo("capture_play_embed", { host: capEmbedUrl.split("/")[2] || "" });
           const embCap = await captureUrlWithHints(capEmbedUrl, playUrl, "", {
-            timeoutMs: 14000,
+            timeoutMs: 12000,
             returnCookiesOnTimeout: true,
           });
           const embPicked = await selectBestCapturedStream(
@@ -1514,13 +1577,16 @@ export async function resolve(ref) {
       }
     } catch (err) {
       logInfo("resolve_play_capture_err", { code: err?.code || "unknown" });
-      if (err?.code === "blocked" && !tmdbId) {
-        throw kino.error("auth_required", "turnstile_gate", {
-          userMessage: pickText(
-            "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar el video.",
-            "Access verification required. Open this title inside BingeBang to verify this video."
-          ),
-        });
+      if (err?.code === "blocked") {
+        captureSawBlock = true;
+        if (!tmdbId) {
+          throw kino.error("auth_required", "turnstile_gate", {
+            userMessage: pickText(
+              "Se requiere verificación de acceso. Ve a Ajustes en BingeBang para verificar y guardar tus cookies.",
+              "Access verification required. Go to BingeBang Settings to verify and save your cookies."
+            ),
+          });
+        }
       }
     }
   }
@@ -1529,8 +1595,8 @@ export async function resolve(ref) {
     if (playBlocked && !ticket) {
       throw kino.error("auth_required", "turnstile_gate", {
         userMessage: pickText(
-          "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
-          "Access verification required. Open this title inside BingeBang to verify this video."
+          "Se requiere verificación de acceso. Ve a Ajustes en BingeBang para verificar y guardar tus cookies.",
+          "Access verification required. Go to BingeBang Settings to verify and save your cookies."
         ),
       });
     }
@@ -1541,6 +1607,14 @@ export async function resolve(ref) {
         if (err?.code === "auth_required") throw err;
         // continúa al error informativo
       }
+    }
+    if (captureSawBlock) {
+      throw kino.error("auth_required", "turnstile_gate", {
+        userMessage: pickText(
+          "El sitio pidió verificación de acceso nuevamente. Ve a Ajustes en BingeBang, reproduce un título en la ventana visual, toca «Listo» y «Guardar».",
+          "The site asked for access verification again. Go to BingeBang Settings, play a title in the visual window, tap Done and Save."
+        ),
+      });
     }
     throw kino.error("unavailable", "no playable stream extracted", {
       userMessage: pickText(

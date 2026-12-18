@@ -736,5 +736,121 @@ test("resolve retries play capture without mismatched Chrome auth headers when P
   });
 });
 
+test("resolve starts cleanly in native WebView mode, retries Pass 2 on cdn-cgi challenge noise, and recovers 403 play page when cookie exists", async () => {
+  const storageMap = new Map();
+  storageMap.set("bb_session_cookie_v1", "cf_clearance=wv_cf_saved; bb_session=bb_saved");
+  const captureCalls = [];
+
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: (k) => (k === "includeSubtitles" ? false : "") },
+    storage: createRealStorage(storageMap),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (url, opts) => {
+        captureCalls.push({ url, opts });
+        assert.equal(opts.headers.Cookie, undefined);
+        assert.equal(opts.headers["User-Agent"], undefined);
+        if (captureCalls.length === 1) {
+          assert.equal(opts.waitForCookie, undefined);
+          return {
+            timedOut: true,
+            finalUrl: url,
+            media: [],
+            requests: [
+              { url: "https://bingebang.sx/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page" },
+              { url: "https://challenges.cloudflare.com/turnstile/v0/api.js" },
+            ],
+            cookies: {},
+          };
+        }
+        assert.equal(opts.waitForCookie, "cf_clearance");
+        return {
+          timedOut: false,
+          finalUrl: url,
+          userAgent: "Mozilla/5.0 (Linux; Android 14; wv) Chrome/141.0.0.0 Mobile Safari/537.36",
+          cookies: { cf_clearance: "wv_cf_fresh", bb_session: "bb_fresh" },
+          media: [],
+          requests: [
+            {
+              url: "https://bingebang.sx/api/player/sources",
+              method: "GET",
+              headers: { "x-bb-ticket": "wv_ticket_live_123456789012345" },
+            },
+          ],
+          subtitles: [],
+        };
+      },
+    },
+    fetch: async (url, opts = {}) => {
+      if (url.includes("/movie/play/")) {
+        return { ok: false, status: 403, headers: {}, text: () => "<html>Just a moment...</html>" };
+      }
+      if (url.includes("/api/player/env")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}' };
+      }
+      if (url.includes("/api/player/sources")) {
+        if (opts.headers?.["X-BB-Ticket"] !== "wv_ticket_live_123456789012345") {
+          return { ok: false, status: 403, headers: {}, text: () => "{}" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "{}",
+          json: () => ({ sources: [{ label: "Yildun 4K", src: "src_wv" }] }),
+        };
+      }
+      if (url.includes("/api/player/resolve")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"url":"https://cdn.example.net/wv/master.m3u8"}' };
+      }
+      if (url === "https://cdn.example.net/wv/master.m3u8") {
+        return { ok: true, status: 200, headers: {}, text: () => "#EXTM3U\n#EXT-X-VERSION:3\n1080.m3u8" };
+      }
+      return { ok: false, status: 404, headers: {}, text: () => "" };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const out = await resolve("m|12|inception-2010-uyknsn||Inception|2010");
+    assert.equal(captureCalls.length, 2);
+    assert.equal(out.url, "https://cdn.example.net/wv/master.m3u8");
+    assert.ok(storageMap.get("bb_session_ua_v1").includes("; wv)"));
+  });
+
+  // If both passes fail with Cloudflare challenge and no stream/backup, surface auth_required pointing to Settings
+  const blockedKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: createRealStorage(new Map([["bb_session_cookie_v1", "cf_clearance=expired"]])),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (url) => ({
+        timedOut: true,
+        finalUrl: url,
+        media: [],
+        requests: [{ url: "https://bingebang.sx/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page" }],
+        cookies: {},
+      }),
+    },
+    fetch: async (url) => {
+      if (url.includes("/api/player/sources")) {
+        return { ok: false, status: 403, headers: {}, text: () => "{}" };
+      }
+      return { ok: true, status: 200, headers: {}, text: () => "<html>No ticket</html>" };
+    },
+  };
+
+  await withMockKino(blockedKino, async () => {
+    await assert.rejects(
+      () => resolve("m|12|inception-2010-uyknsn||Inception|2010"),
+      (err) => err.code === "auth_required" && err.userMessage.includes("Ajustes")
+    );
+  });
+});
+
+
 
 

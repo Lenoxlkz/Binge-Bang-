@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { checkScreenAnswer, checkScreenTree, fakeScreenContext, WIDGETS } from "../sdk/screen.mjs";
 import { screen, screenEvent } from "../src/screen.js";
-import { action } from "../src/settings.js";
+import { action, validateSettings } from "../src/settings.js";
 
 function withMockKino(mockKino, fn) {
   const prev = globalThis.kino;
@@ -111,8 +111,9 @@ test("screenEvent handles filterGenres, openShare, and back cleanly", async () =
   });
 });
 
-test("settings actions verifyAccess and clearSession manage visualBrowser without doneWhen and store multi-cookies + UA", async () => {
+test("settings actions verifyAccess and clearSession use native WebView UA, prune stale Chrome UA, and validateSettings follows contract", async () => {
   const storageMap = new Map();
+  storageMap.set("bb_session_ua_v1", "Mozilla/5.0 Chrome/140.0.0.0");
   let openedOpts = null;
   const mockKino = {
     lang: "es-CO",
@@ -124,7 +125,6 @@ test("settings actions verifyAccess and clearSession manage visualBrowser withou
         openedOpts = opts;
         return {
           status: "done",
-          userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
           cookies: { cf_clearance: "cf_tok_123", bb_session: "verified_cookie_abc" },
         };
       },
@@ -132,15 +132,20 @@ test("settings actions verifyAccess and clearSession manage visualBrowser withou
   };
 
   await withMockKino(mockKino, async () => {
+    assert.equal(await validateSettings({ bbSession: "cf_clearance=ok" }), null);
+    const tooLong = await validateSettings({ bbSession: "x".repeat(501) });
+    assert.equal(typeof tooLong?.bbSession, "string");
+
     const res = await action("verifyAccess");
     assert.equal(openedOpts.url, "https://bingebang.sx/explore");
     assert.equal(openedOpts.doneWhen, undefined);
-    assert.equal(openedOpts.userAgent, "browser");
+    assert.equal(openedOpts.userAgent, undefined);
     assert.equal(openedOpts.collect.storeAs, undefined);
     assert.equal(res.refresh, true);
+    assert.ok(res.message.includes("Guardar"));
     const values = Array.from(storageMap.values()).map(String);
     assert.ok(values.some((v) => v.includes("cf_clearance=cf_tok_123") && v.includes("bb_session=verified_cookie_abc")));
-    assert.ok(values.some((v) => v.includes("Chrome/140.0.0.0")));
+    assert.equal(storageMap.get("bb_session_ua_v1"), undefined);
 
     const clr = await action("clearSession");
     assert.deepEqual(clr.clearSettings, ["bbSession"]);
@@ -250,49 +255,13 @@ test("loadMoreCatalog loads up to 96 items in storage while keeping screen state
   });
 });
 
-test("preparePlay prompts exact video URL verification, saves cookies + UA + bb-ticket HTML, and proceeds to playback even if OkHttp recheck hits TLS gate", async () => {
+test("preparePlay launches playback directly without verification dialog, while Explore banner and Detail route cleanly to Settings", async () => {
   const storageMap = new Map();
-  let seenVbUrl = "";
-  let passedCf = false;
-  let lastFetchUa = "";
-  let lastFetchCookie = "";
-
   const mockKino = {
     lang: "es-CO",
     config: { get: () => "" },
     storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
-    visualBrowser: {
-      available: true,
-      open: async (opts) => {
-        seenVbUrl = opts.url;
-        passedCf = true;
-        return {
-          status: "done",
-          finalUrl: opts.url,
-          userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
-          cookies: { cf_clearance: "cf_pass_xyz", bb_session: "bb_ok_999" },
-          html: '<html><head><meta name="bb-ticket" content="tkt_visual_browser_1234567890"></head><body>Player</body></html>',
-        };
-      },
-    },
-    fetch: async (url, init = {}) => {
-      lastFetchUa = init.headers?.["User-Agent"] || "";
-      lastFetchCookie = init.headers?.Cookie || "";
-      if (url.includes("/api/player/env")) {
-        return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}', json: () => ({ ok: true }) };
-      }
-      if (!passedCf) {
-        return { ok: false, status: 403, headers: {}, text: () => "<html>Just a moment...</html>" };
-      }
-      // Simulates OkHttp TLS fingerprint getting 403 while visualBrowser HTML already has bb-ticket
-      return {
-        ok: false,
-        status: 403,
-        headers: {},
-        text: () => "<html>Just a moment...</html>",
-      };
-    },
   };
 
   await withMockKino(mockKino, async () => {
@@ -303,23 +272,40 @@ test("preparePlay prompts exact video URL verification, saves cookies + UA + bb-
       state: createSampleState(),
       lang: "es-CO",
     });
-    assert.ok(prep.dialog);
-    assert.equal(prep.state.pendingPlay.playUrl, "https://bingebang.sx/movie/play/inception-2010-uyknsn");
-    const checkedPrompt = checkScreenAnswer(prep, "es", { trigger: "tap", apiVersion: 20 });
-    assert.deepEqual(checkedPrompt.dropped, []);
+    assert.equal(prep.dialog, undefined);
+    assert.ok(prep.go?.play);
+    assert.equal(prep.go.play.id, "m-12");
+    const checkedPlay = checkScreenAnswer(prep, "es", { trigger: "tap", apiVersion: 20 });
+    assert.deepEqual(checkedPlay.dropped, []);
 
-    const verifyAns = await screenEvent({
-      name: "verifyPendingPlay",
-      state: prep.state,
+    const exploreTree = await screen({
+      ...fakeScreenContext({ device: "phone", lang: "es" }),
+      state: createSampleState(),
+    });
+    const banner = exploreTree.body.children.find((n) => n.key === "explore_verify_banner");
+    assert.ok(banner);
+    assert.equal(banner.role, "warning");
+    assert.equal(banner.action.label, "Ir a Ajustes");
+    assert.equal(banner.action.onTap.event, "openSettingsTab");
+
+    const toSettings = await screenEvent({
+      name: "openSettingsTab",
+      state: createSampleState(),
       lang: "es-CO",
     });
-    assert.equal(seenVbUrl, "https://bingebang.sx/movie/play/inception-2010-uyknsn");
-    assert.ok(lastFetchUa.includes("Chrome/140.0.0.0"));
-    assert.ok(lastFetchCookie.includes("cf_clearance=cf_pass_xyz"));
-    assert.ok(verifyAns.go?.play);
-    assert.equal(verifyAns.go.play.id, "m-12");
-    assert.ok(typeof storageMap.get("bb_verified_play_page_v1") === "string");
-    assert.ok(storageMap.get("bb_verified_play_page_v1").includes("tkt_visual_browser_1234567890"));
+    assert.equal(toSettings.state.nav, "settings");
+    assert.equal(toSettings.route, undefined);
+
+    const fromDetail = await screenEvent({
+      name: "openSettingsTab",
+      route: { name: "detail", args: { bbId: "12", kind: "movie" } },
+      state: { loaded: true, detail: createSampleState().trendingMovies[0] },
+      lang: "es-CO",
+    });
+    assert.deepEqual(fromDetail.route, { pop: true });
+    assert.equal(fromDetail.state.nav, "settings");
+    const checkedDetailAns = checkScreenAnswer(fromDetail, "es", { trigger: "tap", apiVersion: 20 });
+    assert.deepEqual(checkedDetailAns.dropped, []);
   });
 });
 
@@ -458,42 +444,45 @@ test("calendar stops on has_more:false, keeps state under 4KB, allows tab switch
   });
 });
 
-test("verifyPendingPlay rejects early Done tap when visualBrowser HTML is still blocked by Cloudflare", async () => {
+test("Settings verification guide card, verified Explore banner role, and Detail shortcut render cleanly in ES/EN and TV without dropped nodes", async () => {
   const storageMap = new Map();
+  storageMap.set("bb_session_cookie_v1", "cf_clearance=cf_saved_1");
   const mockKino = {
-    lang: "es-CO",
+    lang: "en-US",
     config: { get: () => "" },
     storage: createRealStorage(storageMap),
     error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
-    visualBrowser: {
-      available: true,
-      open: async () => ({
-        status: "done",
-        userAgent: "Mozilla/5.0 Chrome/140.0.0.0",
-        cookies: {},
-        html: "<html><title>Just a moment...</title></html>",
-      }),
-    },
   };
 
   await withMockKino(mockKino, async () => {
-    const ans = await screenEvent({
-      name: "verifyPendingPlay",
-      state: {
-        ...createSampleState(),
-        pendingPlay: {
-          ref: "m|12|inception-2010-uyknsn|27205|Inception|2010",
-          id: "m-12",
-          kind: "movie",
-          title: "Inception",
-          playUrl: "https://bingebang.sx/movie/play/inception-2010-uyknsn",
-          goKind: "play",
-        },
-      },
-      lang: "es-CO",
+    const enExplore = await screen({
+      ...fakeScreenContext({ device: "phone", lang: "en" }),
+      state: { ...createSampleState(), nav: "explore" },
     });
-    assert.ok(ans.dialog);
-    assert.equal(ans.go, undefined);
+    const banner = enExplore.body.children.find((n) => n.key === "explore_verify_banner");
+    assert.equal(banner.role, "info");
+    assert.equal(banner.action.labelEn, "Go to Settings");
+    const checkedEnExplore = checkScreenTree(enExplore, "en", WIDGETS, { apiVersion: 20 });
+    assert.deepEqual(checkedEnExplore.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar")), []);
+
+    const tvSettings = await screen({
+      ...fakeScreenContext({ device: "tv", lang: "en" }),
+      state: { ...createSampleState(), nav: "settings" },
+    });
+    const settingsJson = JSON.stringify(tvSettings);
+    assert.ok(settingsJson.includes("Quick verification guide"));
+    assert.ok(settingsJson.includes("Save"));
+    const checkedTvSettings = checkScreenTree(tvSettings, "en", WIDGETS, { apiVersion: 20 });
+    assert.deepEqual(checkedTvSettings.dropped.filter((d) => !d.includes("AppBar.mergeWithKinoBar")), []);
+
+    const detailTree = await screen({
+      ...fakeScreenContext({ device: "phone", lang: "es" }),
+      route: { name: "detail", args: { bbId: "12", kind: "movie" } },
+      state: { loaded: true, detail: createSampleState().trendingMovies[0] },
+    });
+    const detailJson = JSON.stringify(detailTree);
+    assert.ok(detailJson.includes("openSettingsTab"));
+    assert.ok(!detailJson.includes("promptVerifyPlay"));
   });
 });
 

@@ -14,11 +14,7 @@ import {
 } from "./constants.js";
 import {
   apiGetJson,
-  buildHeaders,
-  ensurePlayerEnv,
   getStoredSessionCookie,
-  logInfo,
-  mergeSetCookiesFromResponse,
   storageGetJson,
   storageRemove,
   storageSetJson,
@@ -26,15 +22,10 @@ import {
 import {
   decodeRef,
   encodeRef,
-  extractIframeUrlFromText,
-  extractPlayableUrlFromText,
-  extractTicketFromHtml,
-  isPlayResponseBlocked,
   mapCalendarEpisodeToItem,
   mapToKinoItem,
   sanitizeSlug,
 } from "./mappers.js";
-import { openVisualVerificationWindow } from "./settings.js";
 import {
   SHARE_SHEET_KEY,
   buildDefaultShareText,
@@ -585,41 +576,6 @@ async function resolvePlayProbeInfo(rawArg) {
   };
 }
 
-function buildVerificationDialog(pending, lang, retryNotice = false) {
-  const shortUrl = pending.playUrl ? pending.playUrl.replace(/^https:\/\//i, "") : "bingebang.sx";
-  const bodyEs = retryNotice
-    ? `El sitio sigue pidiendo verificación para «${pending.title}» (${shortUrl}).\n\nAbre de nuevo la ventana, espera a que termine de cargar el reproductor y luego toca «Listo» arriba.`
-    : `Para reproducir «${pending.title}», abre la página exacta del video (${shortUrl}) y completa la verificación de seguridad.\n\nCuando cargue el video, toca «Listo» arriba para guardar las cookies de esta y futuras reproducciones.`;
-  const bodyEn = retryNotice
-    ? `The site still requires verification for "${pending.title}" (${shortUrl}).\n\nOpen the window again, wait for the player page to finish loading, and then tap "Done" at the top.`
-    : `To play "${pending.title}", open the exact video page (${shortUrl}) and complete the security check.\n\nOnce the player loads, tap "Done" at the top to save cookies for this and future playbacks.`;
-
-  return {
-    title: pickText("Verificación de acceso", "Access verification", lang),
-    body: pickText(bodyEs, bodyEn, lang),
-    buttons: [
-      {
-        label: "Verificar video ahora",
-        labelEn: "Verify video now",
-        event: "verifyPendingPlay",
-        variant: "primary",
-      },
-      {
-        label: "Reproducir igual",
-        labelEn: "Try playback anyway",
-        event: "forcePendingPlay",
-        variant: "text",
-      },
-      {
-        label: "Cancelar",
-        labelEn: "Cancel",
-        event: "dismissPendingPlay",
-        variant: "text",
-      },
-    ],
-  };
-}
-
 function buildExploreBody({ data, loading, device, lang }) {
   const isTv = device === "tv";
   const movies = Array.isArray(data.trendingMovies) ? data.trendingMovies : [];
@@ -635,6 +591,27 @@ function buildExploreBody({ data, loading, device, lang }) {
     nodes.push({ type: "Skeleton", shape: "line", lines: 4 });
     return nodes;
   }
+
+  const hasCookie = Boolean(getStoredSessionCookie());
+  nodes.push({
+    type: "MaterialBanner",
+    key: "explore_verify_banner",
+    role: hasCookie ? "info" : "warning",
+    title: hasCookie ? "Verificación de acceso BingeBang" : "Verifica tu acceso antes de reproducir",
+    titleEn: hasCookie ? "BingeBang access verification" : "Verify access before playing",
+    text: hasCookie
+      ? "Cookies guardadas. Si vuelve a fallar o pedir seguridad al reproducir, entra a Ajustes para verificar de nuevo."
+      : "Antes de reproducir, entra a Ajustes, abre la ventana web, reproduce un título, espera a que cargue y toca «Listo».",
+    textEn: hasCookie
+      ? "Cookies saved. If playback fails or asks for security again, go to Settings to re-verify."
+      : "Before playing, go to Settings, open the web window, play any title, wait for it to load, and tap Done.",
+    action: {
+      label: "Ir a Ajustes",
+      labelEn: "Go to Settings",
+      onTap: { event: "openSettingsTab" },
+    },
+  });
+  nodes.push({ type: "Spacer", height: 16 });
 
   if (!movies.length && !tv.length && !m4k.length) {
     nodes.push({
@@ -1079,6 +1056,47 @@ function buildSettingsBody({ data, installed }) {
   }
 
   nodes.push({
+    type: "Card",
+    variant: "filled",
+    padding: 16,
+    canRequestFocus: true,
+    children: [
+      {
+        type: "Text",
+        text: "Guía rápida para verificar acceso",
+        textEn: "Quick verification guide",
+        style: "h5",
+      },
+      { type: "Spacer", height: 16 },
+      {
+        type: "Text",
+        text:
+          "Para poder reproducir sin problemas sigue estos pasos:\n" +
+          "1. Toca «Verificar acceso en BingeBang» abajo para abrir la ventana web.\n" +
+          "2. Entra a cualquier película o serie dentro del sitio.\n" +
+          "3. Abre ese título y presiona el botón de Play (supera Cloudflare si sale).\n" +
+          "4. Espera hasta que el video cargue correctamente en pantalla.\n" +
+          "5. Toca «Listo» arriba para guardar las cookies.\n" +
+          "6. Desliza abajo en Ajustes y toca «Guardar» si aparece.\n" +
+          "7. Regresa e intenta reproducir de nuevo.\n" +
+          "8. Repite este proceso cada vez que el sitio vuelva a pedir verificación.",
+        textEn:
+          "Follow these steps for smooth playback:\n" +
+          "1. Tap \"Verify BingeBang access\" below to open the web window.\n" +
+          "2. Open any movie or series inside the site.\n" +
+          "3. Enter that title and press Play (pass Cloudflare if shown).\n" +
+          "4. Wait until the video finishes loading properly.\n" +
+          "5. Tap \"Done\" at the top to save cookies.\n" +
+          "6. Scroll down in Settings and tap \"Save\" if shown.\n" +
+          "7. Go back and try playing your title again.\n" +
+          "8. Repeat whenever the site asks for verification again.",
+        style: "p",
+      },
+    ],
+  });
+  nodes.push({ type: "Spacer", height: 16 });
+
+  nodes.push({
     type: "settings",
     autoSave: true,
     onSaved: "settingsUpdated",
@@ -1204,12 +1222,11 @@ function buildDetailTree({ detail, routeArgs, device, lang, state }) {
         },
         {
           type: "TextButton",
-          labelText: "Verificar video",
-          labelTextEn: "Verify video",
-          icon: "lock",
+          labelText: "Ir a Ajustes",
+          labelTextEn: "Go to Settings",
+          icon: "settings",
           onPressed: {
-            event: "promptVerifyPlay",
-            arg: playArg,
+            event: "openSettingsTab",
           },
         },
       ],
@@ -1477,7 +1494,19 @@ export async function screenEvent(event = {}) {
     }
   }
 
-  if (name === "preparePlay" || name === "promptVerifyPlay") {
+  if (name === "openSettingsTab") {
+    if (routeName === "detail") {
+      return {
+        route: { pop: true },
+        state: compactScreenState(state, { nav: "settings", detail: null, noticeText: undefined }),
+      };
+    }
+    return {
+      state: compactScreenState(state, { nav: "settings", noticeText: undefined }),
+    };
+  }
+
+  if (name === "preparePlay") {
     const info = await resolvePlayProbeInfo(typeof arg === "string" ? arg : "");
     if (!info) {
       return {
@@ -1485,65 +1514,6 @@ export async function screenEvent(event = {}) {
           text: pickText("No se pudo abrir la referencia de reproducción.", "Could not open playback reference.", lang),
           role: "warning",
         },
-      };
-    }
-
-    if (name === "promptVerifyPlay") {
-      if (!info.playUrl) {
-        return {
-          go: {
-            [info.goKind]: {
-              ref: info.ref,
-              kind: info.kind,
-              id: info.id,
-              title: info.title,
-            },
-          },
-        };
-      }
-      return {
-        state: compactScreenState(state, { pendingPlay: info }),
-        dialog: buildVerificationDialog(info, lang, false),
-      };
-    }
-
-    if (!info.playUrl) {
-      return {
-        go: {
-          [info.goKind]: {
-            ref: info.ref,
-            kind: info.kind,
-            id: info.id,
-            title: info.title,
-          },
-        },
-      };
-    }
-
-    try {
-      const playRes = await kino.fetch(info.playUrl, {
-        cookies: false,
-        headers: buildHeaders({
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          Referer: `${BASE_URL}/`,
-        }),
-        timeoutMs: 10000,
-      });
-      mergeSetCookiesFromResponse(playRes);
-      const html = playRes.text();
-      if (isPlayResponseBlocked(playRes, html)) {
-        logInfo("prepare_play_blocked", { status: playRes.status, slug: info.slug });
-        return {
-          state: compactScreenState(state, { pendingPlay: info }),
-          dialog: buildVerificationDialog(info, lang, false),
-        };
-      }
-      await ensurePlayerEnv(info.playUrl);
-    } catch {
-      // Si falla la comprobación previa, ofrecemos verificar acceso en la página exacta del video
-      return {
-        state: compactScreenState(state, { pendingPlay: info }),
-        dialog: buildVerificationDialog(info, lang, false),
       };
     }
 
@@ -1558,141 +1528,6 @@ export async function screenEvent(event = {}) {
         },
       },
     };
-  }
-
-  if (name === "verifyPendingPlay") {
-    const pending = state.pendingPlay;
-    if (!pending || !pending.playUrl) {
-      return {
-        toast: {
-          text: pickText("No hay un video pendiente por verificar.", "No pending video to verify.", lang),
-          role: "info",
-        },
-      };
-    }
-
-    let outcome;
-    try {
-      outcome = await openVisualVerificationWindow({
-        url: pending.playUrl,
-        title: pending.title,
-      });
-    } catch (err) {
-      return {
-        toast: {
-          text:
-            err?.userMessage ||
-            pickText(
-              "La ventana visual no está disponible. Pega tu cookie en Ajustes.",
-              "Visual browser unavailable. Paste your cookie in Settings.",
-              lang
-            ),
-          role: "warning",
-        },
-      };
-    }
-
-    if (!outcome.ok) {
-      return {
-        state: compactScreenState(state, { pendingPlay: null }),
-        toast: {
-          text: pickText("Verificación cancelada.", "Verification cancelled.", lang),
-          role: "info",
-        },
-      };
-    }
-
-    const hasOutcomeTicket = Boolean(extractTicketFromHtml(outcome.html));
-    const hasOutcomeMedia = Boolean(extractPlayableUrlFromText(outcome.html) || extractIframeUrlFromText(outcome.html));
-    logInfo("verify_window_done", {
-      saved: outcome.saved,
-      hasClearance: outcome.hasClearance,
-      pageStillBlocked: outcome.pageStillBlocked,
-      hasOutcomeTicket,
-      hasOutcomeMedia,
-    });
-
-    if (outcome.pageStillBlocked && !outcome.hasClearance) {
-      return {
-        state: compactScreenState(state, { pendingPlay: pending }),
-        dialog: buildVerificationDialog(pending, lang, true),
-      };
-    }
-
-    let stillBlocked = false;
-    try {
-      const recheck = await kino.fetch(pending.playUrl, {
-        cookies: false,
-        headers: buildHeaders({
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          Referer: `${BASE_URL}/`,
-        }),
-        timeoutMs: 10000,
-      });
-      mergeSetCookiesFromResponse(recheck);
-      const recheckHtml = recheck.text();
-      stillBlocked = isPlayResponseBlocked(recheck, recheckHtml);
-      logInfo("verify_recheck", {
-        status: recheck.status,
-        stillBlocked,
-        recheckHasTicket: Boolean(extractTicketFromHtml(recheckHtml)),
-      });
-      if (!stillBlocked) {
-        await ensurePlayerEnv(pending.playUrl);
-      } else if (!outcome.pageStillBlocked && (hasOutcomeTicket || hasOutcomeMedia)) {
-        // La ventana visual ya capturó el HTML verificado con bb-ticket o embed y guardó las cookies
-        stillBlocked = false;
-      }
-    } catch {
-      stillBlocked = !outcome.hasClearance && !hasOutcomeTicket && !hasOutcomeMedia;
-    }
-
-    if (stillBlocked) {
-      return {
-        state: compactScreenState(state, { pendingPlay: pending }),
-        dialog: buildVerificationDialog(pending, lang, true),
-      };
-    }
-
-    return {
-      state: compactScreenState(state, { pendingPlay: null }),
-      go: {
-        [pending.goKind || "title"]: {
-          ref: pending.ref,
-          kind: pending.kind,
-          id: pending.id,
-          title: pending.title,
-        },
-      },
-      toast: {
-        text: pickText(
-          "Acceso verificado y cookies guardadas. Abriendo reproducción...",
-          "Access verified and cookies saved. Opening playback...",
-          lang
-        ),
-        role: "success",
-      },
-    };
-  }
-
-  if (name === "forcePendingPlay") {
-    const pending = state.pendingPlay;
-    if (!pending) return {};
-    return {
-      state: compactScreenState(state, { pendingPlay: null }),
-      go: {
-        [pending.goKind || "title"]: {
-          ref: pending.ref,
-          kind: pending.kind,
-          id: pending.id,
-          title: pending.title,
-        },
-      },
-    };
-  }
-
-  if (name === "dismissPendingPlay") {
-    return { state: compactScreenState(state, { pendingPlay: null }) };
   }
 
   if (name === "reload") {

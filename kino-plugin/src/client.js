@@ -155,6 +155,10 @@ export function getStoredSessionCookie() {
   return mergeCookieHeaders(fromStorage, fromSetting);
 }
 
+export function isWebViewUserAgent(ua) {
+  return /;\s*wv\b|Android WebView/i.test(String(ua || ""));
+}
+
 export function getStoredSessionUserAgent() {
   try {
     const ua = kino.storage?.get(STORAGE_SESSION_UA_KEY);
@@ -265,6 +269,11 @@ export function saveVisualBrowserSession(vbRes, opts = {}) {
       kino.storage.set(STORAGE_SESSION_UA_KEY, vbRes.userAgent.trim(), { ttlMs: SESSION_TTL_MS });
     } catch {
       // ignore UA storage failure
+    }
+  } else {
+    const existingUa = getStoredSessionUserAgent();
+    if (existingUa && !isWebViewUserAgent(existingUa)) {
+      storageRemove(STORAGE_SESSION_UA_KEY);
     }
   }
   if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 60) {

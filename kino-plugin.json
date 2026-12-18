@@ -1,7 +1,7 @@
 {
   "id": "bingebang-kino",
   "name": "BingeBang",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "apiVersion": 9,
   "entry": "plugin.js",
   "icon": "icon.png",
@@ -47,8 +47,8 @@
       "label": "Acceso y verificación",
       "labelEn": "Access and verification",
       "type": "section",
-      "hint": "Si BingeBang pide verificación, abre la ventana visual, completa el paso y toca «Listo» arriba para guardar las cookies.",
-      "hintEn": "If BingeBang asks for verification, open the visual window, complete the check, and tap Done at the top to save cookies."
+      "hint": "1) Abre la ventana abajo, entra a un título y dale Play. 2) Espera que cargue el video y toca «Listo» arriba. 3) Toca «Guardar» abajo si aparece. Repite si vuelve a pedir verificación.",
+      "hintEn": "1) Open the window below, enter a title and press Play. 2) Wait until it loads and tap Done at the top. 3) Tap Save below if shown. Repeat if verification is asked again."
     },
     {
       "key": "verifyAccess",

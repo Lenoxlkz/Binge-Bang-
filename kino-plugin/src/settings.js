@@ -26,8 +26,8 @@ export async function openVisualVerificationWindow({ url, title } = {}) {
   }
 
   const targetUrl = typeof url === "string" && url.startsWith("https://") ? url : `${BASE_URL}/explore`;
-  // Omitimos doneWhen a propósito para que Kino muestre siempre el botón «Listo» arriba
-  // y la persona pueda confirmar justo después de superar Cloudflare o cargar el reproductor.
+  // Omitimos doneWhen y userAgent a propósito para que Kino muestre el botón «Listo»
+  // y ejecute la verificación con el User-Agent nativo de WebView (el mismo de browser.capture).
   const res = await kino.visualBrowser.open({
     url: targetUrl,
     title: String(title || "BingeBang").slice(0, 60),
@@ -36,7 +36,6 @@ export async function openVisualVerificationWindow({ url, title } = {}) {
       html: true,
       finalUrl: true,
     },
-    userAgent: "browser",
     timeoutMs: 180000,
   });
 
@@ -75,16 +74,13 @@ export async function validateSettings(draft) {
   const session = typeof draft?.bbSession === "string" ? draft.bbSession.trim() : "";
   if (session.length > 500) {
     return {
-      accepted: false,
-      fieldErrors: {
-        bbSession: pickText(
-          "La cookie es demasiado larga (máximo 500 caracteres).",
-          "Cookie value is too long (max 500 characters)."
-        ),
-      },
+      bbSession: pickText(
+        "La cookie es demasiado larga (máximo 500 caracteres).",
+        "Cookie value is too long (max 500 characters)."
+      ),
     };
   }
-  return { accepted: true };
+  return null;
 }
 
 export async function settingsStatus() {
@@ -100,8 +96,8 @@ export async function settingsStatus() {
   }
   return {
     sessionStatus: pickText(
-      "Sin sesión guardada (acceso directo activo; si pide verificación al reproducir, usa la ventana visual).",
-      "No saved session (direct mode active; if playback prompts for verification, use the visual window)."
+      "Sin sesión guardada. Abre la ventana de verificación arriba, reproduce un título, toca «Listo» y luego «Guardar».",
+      "No saved session. Open the verification window above, play any title, tap Done, and then tap Save."
     ),
   };
 }
@@ -130,8 +126,8 @@ export async function action(key) {
     if (outcome.ok && outcome.saved) {
       return {
         message: pickText(
-          `Acceso verificado y guardado (${outcome.names.join(", ") || "cookies"}).`,
-          `Access verified and saved (${outcome.names.join(", ") || "cookies"}).`
+          `Acceso verificado y guardado (${outcome.names.join(", ") || "cookies"}). Si aparece el botón «Guardar» abajo, tócalo para confirmar y vuelve a reproducir.`,
+          `Access verified and saved (${outcome.names.join(", ") || "cookies"}). If a "Save" button appears below, tap it to confirm and try playing again.`
         ),
         refresh: true,
       };

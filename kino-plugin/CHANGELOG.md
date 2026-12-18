@@ -2,6 +2,15 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.8] - 2026-12-17
+
+### Fixed
+- **Single Settings Verification Window & Native WebView Cookie Consistency**: Removed the duplicate pre-playback verification dialog/popup (`verifyPendingPlay` / `promptVerifyPlay`) so tapping Play starts playback directly, kept a single verification window in **Settings** (`verifyAccess`), and omitted the forced Chrome `userAgent: "browser"` override so `cf_clearance` and `bb_session` bind under Android WebView's exact native UA (`; wv`) shared with `kino.browser.capture`.
+- **Clean WebView Capture Recovery & Timeout Trim**: Started `capturePlayPageSession` cleanly in native WebView mode when no non-`wv` UA is present, triggered Pass 2 retry even when `cdn-cgi` challenge noise matches `alsoMatch`, recovered `403` play pages via native WebView when verified cookies exist, trimmed `resolveBingeApiRef` timeouts to `12 s`, and fixed `validateSettings` to return `null` or field-error maps per Kino's SDK contract.
+
+### Added
+- **Home Verification Banner & 8-Step Settings Guide**: Added an **Explore** `MaterialBanner` with an automatic **"Ir a Ajustes"** (`openSettingsTab`) shortcut, updated the detail secondary button to jump straight back to Settings, and added a clear 8-step guide inside Settings covering Play → load → **«Listo»** → **«Guardar»** and periodic re-verification.
+
 ## [1.0.7] - 2026-12-17
 
 ### Fixed
