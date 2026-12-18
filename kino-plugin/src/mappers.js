@@ -263,15 +263,40 @@ export function isPlayResponseBlocked(res, html) {
   return detectTurnstileGate(html, res.status, res.headers);
 }
 
+function decodeBase64Ascii(b64) {
+  if (typeof b64 !== "string" || !/^[A-Za-z0-9+/=]{8,1024}$/.test(b64)) return "";
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const clean = b64.replace(/=+$/, "");
+  let bits = 0;
+  let bitCount = 0;
+  let out = "";
+  for (let i = 0; i < clean.length; i++) {
+    const val = alpha.indexOf(clean[i]);
+    if (val < 0) return "";
+    bits = (bits << 6) | val;
+    bitCount += 6;
+    if (bitCount >= 8) {
+      bitCount -= 8;
+      const code = (bits >> bitCount) & 0xff;
+      if (code < 9 || code > 126) return "";
+      out += String.fromCharCode(code);
+    }
+  }
+  return out;
+}
+
 export function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
   const specificPatterns = [
     /<meta\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bcontent=["']([^"']{8,1024})["'])[^>]*>/i,
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
+    /<input\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bvalue=["']([^"']{16,1024})["'])[^>]*>/i,
     /["'](?:x-bb-ticket|bb-ticket|bbTicket|playerTicket)["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
     /\b(?:bbTicket|playerTicket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /data-bb-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-(?:bb-ticket|player-ticket)=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-(?:t|tk)=["']([A-Za-z0-9._~+/=-]{40,300})["']/i,
+    /["']x-bb-ticket["']\s*[,:=]\s*["']([A-Za-z0-9._~+/=-]{40,300})["']/i,
   ];
   for (const re of specificPatterns) {
     const m = re.exec(html);
@@ -282,10 +307,19 @@ export function extractTicketFromHtml(html) {
     /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
     /\bticket\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
     /data-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /(?:api\/player\/sources|x-bb-player)[\s\S]{0,260}?["'](?:t|tk|tok|token|ticket)["']\s*:\s*["']([A-Za-z0-9._~-]{80,280})["']/i,
   ];
   for (const re of genericPatterns) {
     const m = re.exec(withoutDownloadCfg);
     if (m && m[1]) return m[1];
+  }
+  const atobRe = /(?:ticket|x-bb-ticket|bb-player|api\/player)[\s\S]{0,200}?atob\(\s*["']([A-Za-z0-9+/=]{60,400})["']\s*\)/gi;
+  let am;
+  while ((am = atobRe.exec(withoutDownloadCfg)) !== null) {
+    const decoded = decodeBase64Ascii(am[1]).trim();
+    if (/^[A-Za-z0-9._~-]{40,300}$/.test(decoded)) return decoded;
+    const nested = extractTicketFromHtml(decoded);
+    if (nested) return nested;
   }
   return "";
 }
@@ -328,7 +362,7 @@ function isDirectMediaUrl(url) {
   if (typeof url !== "string" || !url.startsWith("https://")) return false;
   if (/\.html?(?:\?|$)/i.test(url)) return false;
   return (
-    /\.(?:m3u8|mpd|mp4)(?:\?|$)/i.test(url) ||
+    /\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?|$)/i.test(url) ||
     /\/hls\//i.test(url) ||
     /\/stream(?:\?|\/|$)/i.test(url) ||
     /master\.txt(?:\?|$)/i.test(url) ||
@@ -336,11 +370,31 @@ function isDirectMediaUrl(url) {
   );
 }
 
-export function extractPlayableUrlFromText(text) {
-  if (!text || typeof text !== "string") return "";
+function mediaPriority(url) {
+  const low = String(url || "").split("?")[0].toLowerCase();
+  if (low.endsWith(".m3u8")) return 100;
+  if (low.endsWith(".mpd")) return 90;
+  if (low.endsWith(".mp4") || low.endsWith(".webm") || low.endsWith(".mkv")) return 80;
+  if (low.endsWith("master.txt")) return 60;
+  if (/workers\.dev\/.+\.txt$/.test(low)) return 40;
+  return 50;
+}
+
+export function extractAllPlayableUrlsFromText(text) {
+  if (!text || typeof text !== "string") return [];
+  const found = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    if (typeof raw !== "string") return;
+    const clean = raw.replace(/\\\//g, "/").trim();
+    if (!clean || seen.has(clean) || !isDirectMediaUrl(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+
   const trimmed = text.trim();
-  if (trimmed.startsWith("https://") && !trimmed.includes("\n") && isDirectMediaUrl(trimmed.split(/\s+/)[0])) {
-    return trimmed.split(/\s+/)[0];
+  if (trimmed.startsWith("https://") && !trimmed.includes("\n")) {
+    pushUrl(trimmed.split(/\s+/)[0]);
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
@@ -355,27 +409,60 @@ export function extractPlayableUrlFromText(text) {
         data?.source?.url,
         data?.data?.url,
         data?.data?.stream,
-        Array.isArray(data?.sources) ? data.sources[0]?.url || data.sources[0]?.file : null,
       ];
-      for (const c of candidates) {
-        if (typeof c === "string" && isDirectMediaUrl(c)) return c;
+      if (Array.isArray(data?.sources)) {
+        for (const s of data.sources) {
+          candidates.push(s?.url, s?.file, s?.src);
+        }
       }
+      if (Array.isArray(data)) {
+        for (const s of data) {
+          candidates.push(typeof s === "string" ? s : s?.url || s?.file || s?.src);
+        }
+      }
+      for (const c of candidates) pushUrl(c);
     } catch {
       // fall through to regex scan
     }
   }
-  const m =
-    /https:\/\/[^\s"'`<>\\]+(?:\.(?:m3u8|mpd|mp4)|master\.txt|workers\.dev\/[^\s"'`<>\\]+\.txt)(?:\?[^\s"'`<>\\]*)?/i.exec(
-      text
-    );
-  return m && !/\.html?(?:\?|$)/i.test(m[0]) ? m[0] : "";
+
+  const re =
+    /https:(?:\\\/\\\/|\/\/)[^\s"'`<>\\]+(?:\.(?:m3u8|mpd|mp4|webm|mkv)|master\.txt|workers\.dev(?:\\\/|\/)[^\s"'`<>\\]+\.txt)(?:\?[^\s"'`<>\\]*)?/gi;
+  let m;
+  while ((m = re.exec(text)) !== null && found.length < 16) {
+    if (!/\.html?(?:\?|$)/i.test(m[0])) pushUrl(m[0]);
+  }
+
+  return found.sort((a, b) => mediaPriority(b) - mediaPriority(a));
 }
 
-export function extractIframeUrlFromText(text) {
-  if (!text || typeof text !== "string") return "";
+export function extractPlayableUrlFromText(text) {
+  return extractAllPlayableUrlsFromText(text)[0] || "";
+}
+
+function isUsefulEmbedUrl(url) {
+  if (typeof url !== "string" || !url.startsWith("https://")) return false;
+  if (isDirectMediaUrl(url)) return false;
+  if (/\.(?:js|mjs|css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf)(?:\?|$)/i.test(url)) return false;
+  if (/(?:googletagmanager|google-analytics|doubleclick|histats|challenges\.cloudflare\.com|schema\.org)/i.test(url)) return false;
+  return true;
+}
+
+export function extractAllIframeUrlsFromText(text) {
+  if (!text || typeof text !== "string") return [];
+  const found = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    if (typeof raw !== "string") return;
+    const clean = raw.replace(/\\\//g, "/").trim();
+    if (!clean || seen.has(clean) || !isUsefulEmbedUrl(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+
   const trimmed = text.trim();
-  if (trimmed.startsWith("https://") && !trimmed.includes("\n") && !isDirectMediaUrl(trimmed.split(/\s+/)[0])) {
-    return trimmed.split(/\s+/)[0];
+  if (trimmed.startsWith("https://") && !trimmed.includes("\n")) {
+    pushUrl(trimmed.split(/\s+/)[0]);
   }
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
@@ -391,15 +478,25 @@ export function extractIframeUrlFromText(text) {
         data?.data?.iframe,
         data?.data?.url,
       ];
-      for (const c of candidates) {
-        if (typeof c === "string" && c.startsWith("https://") && !isDirectMediaUrl(c)) {
-          return c;
+      if (Array.isArray(data?.sources)) {
+        for (const s of data.sources) {
+          candidates.push(s?.embed, s?.iframe, s?.url);
         }
       }
+      for (const c of candidates) pushUrl(c);
     } catch {
       // plain html/text
     }
   }
-  const m = /<iframe[^>]+src=["'](https:\/\/[^"']+)["']/i.exec(text);
-  return m ? m[1] : "";
+
+  const tagRe = /<(?:iframe|video|source)\b[^>]+(?:src|data-src)=["'](https:\/\/[^"']+)["']/gi;
+  let m;
+  while ((m = tagRe.exec(text)) !== null && found.length < 10) {
+    pushUrl(m[1]);
+  }
+  return found;
+}
+
+export function extractIframeUrlFromText(text) {
+  return extractAllIframeUrlsFromText(text)[0] || "";
 }

@@ -606,4 +606,135 @@ test("resolve recovers when 200 play page hides dynamic x-bb-ticket and /api/pla
   });
 });
 
+test("extractors prioritize .m3u8 over workers.dev .txt decoys and decode contextual/atob tickets", () => {
+  const mixedPayload = JSON.stringify({
+    sources: [
+      { url: "https://abc.uda7w02y.workers.dev/encrypted_chunk.txt?r=1" },
+      { url: "https://cdn.example.net/hls/real_master.m3u8?token=ok" },
+    ],
+  });
+  assert.equal(extractPlayableUrlFromText(mixedPayload), "https://cdn.example.net/hls/real_master.m3u8?token=ok");
+
+  const b64Ticket = Buffer.from("tkt_decoded_from_atob_1234567890_abcdefghijklmnopqrstuvwxyz").toString("base64");
+  const atobHtml = `<script>fetch("/api/player/sources",{headers:{"X-BB-Ticket":atob("${b64Ticket}")}})</script>`;
+  assert.equal(extractTicketFromHtml(atobHtml), "tkt_decoded_from_atob_1234567890_abcdefghijklmnopqrstuvwxyz");
+
+  const ctxHtml = `<script>var s="ok";req.setRequestHeader("X-BB-Ticket","ctx_ticket_val_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789");</script>`;
+  assert.equal(extractTicketFromHtml(ctxHtml), "ctx_ticket_val_0123456789_abcdefghijklmnopqrstuvwxyz_0123456789");
+});
+
+test("resolve retries play capture without mismatched Chrome auth headers when Pass 1 returns 0 media/requests, and bingeapi omits bingebang UA", async () => {
+  const storageMap = new Map();
+  storageMap.set("bb_session_cookie_v1", "cf_clearance=chrome_cf_1");
+  storageMap.set(
+    "bb_session_ua_v1",
+    "Mozilla/5.0 (Linux; Android 14) Chrome/141.0.0.0 Mobile Safari/537.36"
+  );
+  const captureCalls = [];
+
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: (k) => (k === "includeSubtitles" ? false : "") },
+    storage: createRealStorage(storageMap),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (url, opts) => {
+        captureCalls.push({ url, opts });
+        if (captureCalls.length === 1) {
+          assert.ok(opts.headers.Cookie.includes("cf_clearance=chrome_cf_1"));
+          assert.ok(opts.alsoMatch.includes("/api/player/env"));
+          assert.ok(opts.alsoMatch.includes("cdn-cgi"));
+          return { timedOut: true, finalUrl: url, media: [], requests: [], cookies: {} };
+        }
+        assert.equal(opts.headers.Cookie, undefined);
+        assert.equal(opts.headers["User-Agent"], undefined);
+        return {
+          timedOut: false,
+          finalUrl: url,
+          userAgent: "Mozilla/5.0 (Linux; Android 14; wv) Chrome/141.0.0.0 Mobile Safari/537.36",
+          cookies: { cf_clearance: "wv_cf_2", bb_session: "bb_2" },
+          media: [],
+          requests: [
+            {
+              url: "https://bingebang.sx/api/player/sources",
+              method: "GET",
+              headers: { "x-bb-ticket": "pass2_ticket_live_12345678901234" },
+            },
+          ],
+          subtitles: [],
+        };
+      },
+    },
+    fetch: async (url, opts = {}) => {
+      if (url.includes("/movie/play/")) {
+        return { ok: true, status: 200, headers: {}, text: () => "<html><title>Test</title></html>" };
+      }
+      if (url.includes("/api/player/env")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}' };
+      }
+      if (url.includes("/api/player/sources")) {
+        if (opts.headers?.["X-BB-Ticket"] !== "pass2_ticket_live_12345678901234") {
+          return { ok: false, status: 403, headers: {}, text: () => "{}" };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "{}",
+          json: () => ({ sources: [{ label: "Sirius 4K", src: "src_s" }] }),
+        };
+      }
+      if (url.includes("/api/player/resolve")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"url":"https://cdn.example.net/ok/index.m3u8"}' };
+      }
+      if (url === "https://cdn.example.net/ok/index.m3u8") {
+        return { ok: true, status: 200, headers: {}, text: () => "#EXTM3U\n#EXT-X-VERSION:3\n1080.m3u8" };
+      }
+      return { ok: false, status: 404, headers: {}, text: () => "" };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const out = await resolve("m|12|inception-2010-uyknsn|27205|Inception|2010");
+    assert.equal(captureCalls.length, 2);
+    assert.equal(out.url, "https://cdn.example.net/ok/index.m3u8");
+    assert.equal(out.label, "Sirius 4K");
+  });
+
+  // Also verify bingeapi sends https://bingebang.sx/ Referer without bingebang Chrome User-Agent override
+  let bapiHeaders = null;
+  const mockBapi = {
+    lang: "es-CO",
+    config: { get: (k) => (k === "preferredServer" ? "bingeapi" : "") },
+    storage: createRealStorage(storageMap),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (_url, opts) => {
+        bapiHeaders = opts.headers;
+        return {
+          media: [{ url: "https://cdn.example.net/bapi/master.m3u8" }],
+          subtitles: [],
+          userAgent: "Mozilla/5.0 (Linux; Android 14; wv) Chrome/141.0.0.0 Mobile Safari/537.36",
+        };
+      },
+    },
+    fetch: async (url) => {
+      if (url === "https://cdn.example.net/bapi/master.m3u8") {
+        return { ok: true, status: 200, headers: {}, text: () => "#EXTM3U\n#EXT-X-TARGETDURATION:6\nseg0.ts" };
+      }
+      return { ok: false, status: 404, headers: {}, text: () => "" };
+    },
+  };
+
+  await withMockKino(mockBapi, async () => {
+    const out = await resolve("bingeapi|movie|1003596|Avengers: Doomsday");
+    assert.equal(bapiHeaders.Referer, "https://bingebang.sx/");
+    assert.equal(bapiHeaders["User-Agent"], undefined);
+    assert.equal(out.url, "https://cdn.example.net/bapi/master.m3u8");
+  });
+});
+
+
 

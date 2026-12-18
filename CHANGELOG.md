@@ -2,6 +2,12 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.7] - 2026-12-17
+
+### Fixed
+- **UA-Consistent `capturePlayPageSession` Retry & Full Player Capture Visibility**: Expanded `alsoMatch` on `/movie/play/...` & `/tv/play/...` captures to observe `/api/player/env`, `/api/player/resolve`, `/api/player/gate`, `cdn-cgi`, and `bingeapi.st` embeds alongside `/api/player/sources` (`15 s` window), added automatic Pass 2 retry without stored Chrome `Cookie`/`User-Agent` overrides when Pass 1 yields `0` media and `0` requests (preventing Cloudflare subrequest `; wv` vs Chrome UA mismatches), and followed any captured `bingeapi.st` embed URL directly.
+- **Multi-Candidate Stream Prioritization & Extended Ticket Extraction**: Ranked all playable URLs (`.m3u8` > `.mpd` > `.mp4` > `master.txt` > `workers.dev/*.txt`) across responses and HTML instead of stopping at a single `.txt` candidate, added contextual `X-BB-Ticket` / `atob()` / `data-t` ticket extraction + full head/tail preservation in `condenseVerifiedHtml()`, and isolated `resolveBingeApiRef()` from `bingebang.sx` Chrome `User-Agent` overrides while sending `Referer: https://bingebang.sx/`.
+
 ## [1.0.6] - 2026-12-17
 
 ### Fixed

@@ -42,6 +42,7 @@ node sdk/run.mjs --lang en . screen
 
 | Versión | Fecha | Estado | Notas clave |
 | :--- | :--- | :--- | :--- |
+| `1.0.7` | 2026-12-17 | Corrección | Captura ampliada (`/api/player/env`, `gate`, `resolve`, `cdn-cgi`, `bingeapi.st`) con reintento limpio sin conflicto Chrome/WebView UA cuando el pase 1 devuelve `0` peticiones, priorización multicandidato (`.m3u8` sobre `.txt` cifrados), extracción extendida de `X-BB-Ticket`/`atob()` y aislamiento de `Referer`/`User-Agent` en BingeAPI |
 | `1.0.6` | 2026-12-17 | Corrección | Captura autenticada en WebView de `x-bb-ticket` y cookies cuando `/api/player/sources` devuelve `403` sin ticket inline (incluyendo cambio de servidor `srv|`); exclusión de `workers.dev/*.txt` del `match` primario para evitar cierre prematuro de `captureAll` sobre flujos cifrados `"~'8..."` |
 | `1.0.5` | 2026-12-17 | Corrección | Validación real `#EXTM3U`/`<MPD>` de flujos en `resolve()` (evita HTML/segmentos `.ts` en ExoPlayer) + consulta a `/api/player/sources` sin `bb-ticket` inline; filtro de géneros en Catálogo y Explorar con `genres=` y mapeo Cine/Serie; persistencia real de `page`/`hasMore` para «Cargar más» |
 | `1.0.4` | 2026-12-16 | Corrección | Listas de pantalla movidas a `kino.storage` JSON (`state` < 1 KB, sin bloqueo de pestañas tras «Cargar más»), corrección de `"[object Object]"` + `.remove()` en almacenamiento, soporte HLS `.txt` (`workers.dev`), petición base `/api/player/sources` y eliminación de cuelgue de 20 s en `resolve()` |

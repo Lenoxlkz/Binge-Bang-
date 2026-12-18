@@ -13,7 +13,7 @@ import {
   STORAGE_PLAY_TICKET_KEY,
   STORAGE_VERIFIED_PAGE_KEY,
 } from "./constants.js";
-import { extractSearchTokenFromHtml } from "./mappers.js";
+import { extractSearchTokenFromHtml, extractTicketFromHtml } from "./mappers.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const VERIFIED_PAGE_TTL_MS = 5 * 60 * 1000;
@@ -74,16 +74,21 @@ export function condenseVerifiedHtml(html) {
   const parts = [];
   const metaMatches = html.match(/<meta\b[^>]*>/gi) || [];
   for (const m of metaMatches) {
-    if (/bb-ticket|bb-st|title|og:/i.test(m)) parts.push(m);
+    if (/bb-ticket|bb-st|csrf|title|og:/i.test(m)) parts.push(m);
   }
-  const iframeMatches = html.match(/<iframe\b[^>]*>[\s\S]*?<\/iframe>|<iframe\b[^>]*>/gi) || [];
-  for (const f of iframeMatches) {
-    parts.push(f.slice(0, 1000));
+  const mediaTagMatches =
+    html.match(/<(?:iframe|video|source)\b[^>]*>[\s\S]*?<\/(?:iframe|video)>|<(?:iframe|video|source)\b[^>]*>/gi) || [];
+  for (const f of mediaTagMatches) {
+    parts.push(f.slice(0, 1200));
   }
   const scriptMatches = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
   for (const s of scriptMatches) {
     if (/ticket|bb-ticket|x-bb-ticket|bbTicket|playerTicket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
-      parts.push(s.slice(0, 6000));
+      if (s.length <= 6000) {
+        parts.push(s);
+      } else {
+        parts.push(s.slice(0, 3000) + "\n/*...*/\n" + s.slice(-3000));
+      }
     }
   }
   const combined = parts.join("\n").slice(0, 28000);
@@ -264,6 +269,10 @@ export function saveVisualBrowserSession(vbRes, opts = {}) {
   }
   if (!opts.pageStillBlocked && typeof vbRes.html === "string" && vbRes.html.length > 60) {
     const pageUrl = String(vbRes.finalUrl || opts.targetUrl || "");
+    const foundTicket = extractTicketFromHtml(vbRes.html);
+    if (foundTicket) {
+      saveVerifiedPlayTicket(pageUrl, foundTicket);
+    }
     storageSetJson(
       STORAGE_VERIFIED_PAGE_KEY,
       {
