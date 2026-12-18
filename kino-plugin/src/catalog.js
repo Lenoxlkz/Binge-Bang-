@@ -77,6 +77,20 @@ function getConfigStr(key, fallback = "") {
   return fallback;
 }
 
+function normalizeDiscoverGenreForKind(genreId, apiKind) {
+  const g = String(genreId || "").trim();
+  if (!g) return "";
+  if (apiKind === "tv") {
+    if (g === "28" || g === "12") return "10759";
+    if (g === "878" || g === "14") return "10765";
+    if (g === "10752") return "10768";
+  } else {
+    if (g === "10759") return "28";
+    if (g === "10765") return "878";
+  }
+  return g;
+}
+
 function inferMime(url) {
   const raw = String(url || "");
   const clean = raw.split("?")[0].toLowerCase();
@@ -308,12 +322,13 @@ export async function browse(ref, cursor) {
     const parts = rawRef.split(":");
     const kind = parts[1] === "tv" || parts[1] === "series" ? "tv" : "movie";
     const sort = parts[2] || "popularity.desc";
-    const genre = parts[3] || "";
-    const provider = parts[4] || "";
+    const rawGenre = parts[3] || "";
+    const apiGenre = normalizeDiscoverGenreForKind(rawGenre, kind);
+    const provider = parts[4] && parts[4] !== "all" ? parts[4] : "";
     const qs = [
       `page=${page}`,
       `sort=${encodeURIComponent(sort)}`,
-      genre ? `genre=${encodeURIComponent(genre)}` : "",
+      apiGenre ? `genres=${encodeURIComponent(apiGenre)}` : "",
       provider ? `provider=${encodeURIComponent(provider)}` : "",
     ]
       .filter(Boolean)
@@ -322,9 +337,23 @@ export async function browse(ref, cursor) {
     const data = await apiGetJson(`/api/discover/${kind}?${qs}`, {
       referer: `${BASE_URL}/explore`,
     });
+    const rawResults = Array.isArray(data?.results) ? data.results : Array.isArray(data?.items) ? data.items : [];
     const items = mapListResults(data, kind);
-    const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-    const hasMore = totalPages ? page < totalPages : items.length >= 18;
+    const totalPages = Number(
+      data?.total_pages ?? data?.totalPages ?? data?.pages ?? data?.pagination?.total_pages ?? data?.pagination?.totalPages ?? 0
+    );
+    const explicitMore =
+      typeof data?.has_more === "boolean"
+        ? data.has_more
+        : typeof data?.hasMore === "boolean"
+          ? data.hasMore
+          : null;
+    const hasMore =
+      totalPages > 0
+        ? page < totalPages
+        : explicitMore !== null
+          ? explicitMore
+          : rawResults.length >= 10 || items.length >= 10;
     return {
       items,
       next: hasMore && page < 25 ? String(page + 1) : undefined,
@@ -448,46 +477,253 @@ export async function prepare() {
   }
 }
 
-function pickCapturedMedia(cap, fallbackReferer, fallbackUa) {
-  if (!cap || typeof cap !== "object") return null;
-  const mediaList = Array.isArray(cap.media) ? cap.media : [];
-  const firstMedia = mediaList.find((m) => m && typeof m.url === "string" && /^https?:\/\//i.test(m.url));
-  if (firstMedia) {
-    return {
-      url: firstMedia.url,
-      mime: firstMedia.mime || inferMime(firstMedia.url),
-      headers:
-        firstMedia.headers && Object.keys(firstMedia.headers).length
-          ? firstMedia.headers
-          : { Referer: fallbackReferer, "User-Agent": fallbackUa },
-    };
-  }
-  const reqList = Array.isArray(cap.requests) ? cap.requests : [];
-  const reqHit = reqList.find(
-    (r) =>
-      r &&
-      typeof r.url === "string" &&
-      /^https?:\/\//i.test(r.url) &&
-      (/\.(m3u8|mpd|mp4)(\?|$)/i.test(r.url) || /master\.txt|workers\.dev\/[^\s]+\.txt/i.test(r.url))
+const DISALLOWED_STREAM_EXT_RE =
+  /\.(?:ts|m4s|mp3|aac|js|mjs|css|html?|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|vtt|srt|ass|json)(?:\?|$)/i;
+const AD_HOST_RE =
+  /(?:doubleclick|googlesyndication|google-analytics|googletagmanager|facebook\.net|histats|popads|exoclick|adservice)/i;
+
+function isCandidateStreamUrl(url) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  if (DISALLOWED_STREAM_EXT_RE.test(url)) return false;
+  if (AD_HOST_RE.test(url)) return false;
+  return (
+    /\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?|$)/i.test(url) ||
+    /master\.txt(?:\?|$)/i.test(url) ||
+    /workers\.dev\/[^\s]+\.txt(?:\?|$)/i.test(url) ||
+    /videoplayback/i.test(url) ||
+    /\/hls\//i.test(url)
   );
-  if (reqHit) {
-    return {
-      url: reqHit.url,
-      mime: inferMime(reqHit.url),
-      headers:
-        reqHit.headers && Object.keys(reqHit.headers).length
-          ? reqHit.headers
-          : { Referer: fallbackReferer, "User-Agent": fallbackUa },
-    };
+}
+
+function scoreCandidateUrl(url) {
+  const low = String(url || "").split("?")[0].toLowerCase();
+  if (low.endsWith(".m3u8")) {
+    if (/(?:master|index|playlist)\.m3u8$/i.test(low)) return 100;
+    return 90;
   }
-  if (typeof cap.url === "string" && /^https?:\/\//i.test(cap.url)) {
-    return {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: fallbackReferer, "User-Agent": fallbackUa },
-    };
+  if (low.endsWith(".mpd")) return 85;
+  if (low.endsWith(".mp4") || low.endsWith(".webm") || /videoplayback/i.test(url)) return 80;
+  if (low.endsWith("master.txt")) return 60;
+  if (/workers\.dev\/.+\.txt$/i.test(low)) return 55;
+  if (/\/hls\//i.test(low)) return 40;
+  return 10;
+}
+
+function originOfUrl(url) {
+  const m = /^(https?:\/\/[^/]+)/i.exec(String(url || ""));
+  return m ? m[1] : "";
+}
+
+function normalizeCandidateHeaders(rawHeaders, fallbackReferer, fallbackUa) {
+  const base = {};
+  if (rawHeaders && typeof rawHeaders === "object") {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v === "string" && v.trim()) {
+        base[k] = v.trim();
+      }
+    }
   }
-  return null;
+  if (!base.Referer && !base.referer && fallbackReferer) {
+    base.Referer = fallbackReferer;
+  }
+  if (!base["User-Agent"] && !base["user-agent"] && fallbackUa) {
+    base["User-Agent"] = fallbackUa;
+  }
+  return base;
+}
+
+function collectCapturedCandidates(cap, fallbackReferer, fallbackUa) {
+  if (!cap || typeof cap !== "object") return [];
+  const list = [];
+  const seen = new Set();
+  const pushCandidate = (url, mime, rawHeaders) => {
+    if (!isCandidateStreamUrl(url) || seen.has(url)) return;
+    seen.add(url);
+    list.push({
+      url,
+      mime: mime || inferMime(url),
+      headers: normalizeCandidateHeaders(rawHeaders, fallbackReferer, fallbackUa),
+      score: scoreCandidateUrl(url),
+    });
+  };
+
+  const mediaList = Array.isArray(cap.media) ? cap.media : [];
+  for (const m of mediaList) {
+    if (m && typeof m.url === "string") {
+      pushCandidate(m.url, m.mime, m.headers);
+    }
+  }
+
+  const reqList = Array.isArray(cap.requests) ? cap.requests : [];
+  for (const r of reqList) {
+    if (r && typeof r.url === "string") {
+      pushCandidate(r.url, undefined, r.headers);
+    }
+  }
+
+  if (typeof cap.url === "string") {
+    pushCandidate(cap.url, cap.mime, cap.headers);
+  }
+
+  return list.sort((a, b) => b.score - a.score);
+}
+
+function looksLikeHtmlOrError(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith("<!doctype") ||
+    trimmed.startsWith("<html") ||
+    trimmed.startsWith("<head") ||
+    trimmed.startsWith("<body") ||
+    trimmed.includes("just a moment") ||
+    trimmed.includes("attention required") ||
+    trimmed.includes("<title>404") ||
+    trimmed.includes("<title>403")
+  );
+}
+
+async function verifyStreamCandidate(candidate, fallbackReferer, streamUa, depth = 0) {
+  if (!candidate || typeof candidate.url !== "string") return { ok: false, explicitReject: true };
+  const url = candidate.url;
+  const mime = candidate.mime || inferMime(url);
+  const headers = normalizeCandidateHeaders(candidate.headers, fallbackReferer, streamUa);
+
+  if (typeof kino?.fetch !== "function") {
+    return { ok: true, verified: true, stream: { url, mime, headers } };
+  }
+
+  const isManifestLike =
+    mime === "application/x-mpegURL" ||
+    mime === "application/dash+xml" ||
+    /\.(?:m3u8|mpd|txt)(?:\?|$)/i.test(url) ||
+    /\/hls\//i.test(url);
+
+  if (!isManifestLike) {
+    return { ok: true, verified: false, stream: { url, mime, headers } };
+  }
+
+  const refHeader = headers.Referer || headers.referer || fallbackReferer || `${BASE_URL}/`;
+  const originHeader = headers.Origin || headers.origin || originOfUrl(refHeader);
+  const attemptHeadersList = [
+    { Accept: "*/*", ...headers },
+    ...(originHeader && !(headers.Origin || headers.origin)
+      ? [{ Accept: "*/*", ...headers, Origin: originHeader, Referer: refHeader }]
+      : []),
+  ];
+
+  let lastStatus = 0;
+  let explicitReject = false;
+
+  for (let i = 0; i < attemptHeadersList.length; i++) {
+    try {
+      const res = await kino.fetch(url, {
+        cookies: false,
+        headers: attemptHeadersList[i],
+        timeoutMs: 7000,
+      });
+      lastStatus = Number(res?.status) || 0;
+      if (!res?.ok) {
+        if (lastStatus === 404 || lastStatus === 410) {
+          explicitReject = true;
+          break;
+        }
+        continue;
+      }
+
+      const contentType = String(res?.headers?.["content-type"] || "").toLowerCase();
+      const body = typeof res.text === "function" ? res.text() : "";
+
+      if (/#EXTM3U|#EXT-X-/i.test(body)) {
+        return {
+          ok: true,
+          verified: true,
+          stream: {
+            url,
+            mime: "application/x-mpegURL",
+            headers: attemptHeadersList[i],
+          },
+        };
+      }
+
+      if (/<MPD\b/i.test(body)) {
+        return {
+          ok: true,
+          verified: true,
+          stream: {
+            url,
+            mime: "application/dash+xml",
+            headers: attemptHeadersList[i],
+          },
+        };
+      }
+
+      if (depth < 1) {
+        const innerUrl = extractPlayableUrlFromText(body);
+        if (innerUrl && innerUrl !== url && isCandidateStreamUrl(innerUrl)) {
+          const innerCheck = await verifyStreamCandidate(
+            {
+              url: innerUrl,
+              mime: inferMime(innerUrl),
+              headers: { Referer: refHeader, "User-Agent": streamUa },
+            },
+            refHeader,
+            streamUa,
+            depth + 1
+          );
+          if (innerCheck.ok) return innerCheck;
+        }
+      }
+
+      // HTTP 200 pero el cuerpo es HTML o texto sin #EXTM3U / <MPD: jamás entregarlo a ExoPlayer como HLS
+      if (contentType.includes("text/html") || looksLikeHtmlOrError(body) || body.trim().length > 0) {
+        logInfo("stream_probe_malformed", {
+          status: lastStatus,
+          contentType: contentType.slice(0, 40),
+          sample: body.trim().slice(0, 60),
+        });
+        explicitReject = true;
+        break;
+      }
+    } catch {
+      // network error / timeout during probe
+    }
+  }
+
+  return { ok: false, explicitReject, status: lastStatus, candidate: { url, mime, headers } };
+}
+
+async function selectBestCapturedStream(cap, fallbackReferer, streamUa) {
+  const candidates = collectCapturedCandidates(cap, fallbackReferer, streamUa);
+  if (!candidates.length) return null;
+
+  let backupExplicit = null;
+  for (let i = 0; i < candidates.length && i < 8; i++) {
+    const c = candidates[i];
+    const check = await verifyStreamCandidate(c, fallbackReferer, streamUa);
+    if (check.ok && check.verified) {
+      return check.stream;
+    }
+    if (check.ok && !backupExplicit) {
+      backupExplicit = check.stream;
+    } else if (
+      !check.explicitReject &&
+      !backupExplicit &&
+      /\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?|$)/i.test(c.url) &&
+      check.status !== 404 &&
+      check.status !== 410
+    ) {
+      backupExplicit = { url: c.url, mime: c.mime, headers: c.headers };
+    }
+  }
+  return backupExplicit;
+}
+
+function pickCapturedMedia(cap, fallbackReferer, fallbackUa) {
+  const list = collectCapturedCandidates(cap, fallbackReferer, fallbackUa);
+  if (!list.length) return null;
+  return { url: list[0].url, mime: list[0].mime, headers: list[0].headers };
 }
 
 async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false, alsoMatch = null } = {}) {
@@ -507,12 +743,11 @@ async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookie
     timeoutMs: 14000,
   };
   if (kino.browser.captureAll === true) {
+    captureOpts.captureAll = true;
     if (Array.isArray(alsoMatch) && alsoMatch.length) {
-      captureOpts.captureAll = true;
       captureOpts.alsoMatch = alsoMatch;
     }
     if (withCookieWait) {
-      captureOpts.captureAll = true;
       captureOpts.waitForCookie = "cf_clearance";
     }
   }
@@ -522,8 +757,19 @@ async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookie
 async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
   const streamUrl = extractPlayableUrlFromText(bodyText);
   if (streamUrl) {
-    const isTxtManifest = /\.txt(?:\?|$)/i.test(streamUrl);
-    if (isTxtManifest) {
+    const check = await verifyStreamCandidate(
+      {
+        url: streamUrl,
+        mime: inferMime(streamUrl),
+        headers: { Origin: BASE_URL, Referer: `${BASE_URL}/`, "User-Agent": streamUa },
+      },
+      `${BASE_URL}/`,
+      streamUa
+    );
+    if (check.ok) return check.stream;
+
+    // Si era un .txt envolviendo un iframe, intentar capturar el iframe
+    if (/\.txt(?:\?|$)/i.test(streamUrl)) {
       try {
         const probeRes = await kino.fetch(streamUrl, {
           cookies: false,
@@ -532,50 +778,20 @@ async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
             Origin: BASE_URL,
             Referer: `${BASE_URL}/`,
           }),
-          timeoutMs: 10000,
+          timeoutMs: 8000,
         });
-        logInfo("resolve_txt_probe", { status: probeRes?.status, ok: Boolean(probeRes?.ok) });
         if (probeRes?.ok) {
-          const probeText = probeRes.text();
-          if (/#EXTM3U|#EXT-X-/i.test(probeText)) {
-            return {
-              url: streamUrl,
-              mime: "application/x-mpegURL",
-              headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
-            };
-          }
-          const innerStream = extractPlayableUrlFromText(probeText);
-          if (innerStream && !/\.txt(?:\?|$)/i.test(innerStream)) {
-            return {
-              url: innerStream,
-              mime: inferMime(innerStream),
-              headers: { Referer: streamUrl, "User-Agent": streamUa },
-            };
-          }
-          const innerIframe = extractIframeUrlFromText(probeText);
+          const innerIframe = extractIframeUrlFromText(probeRes.text());
           if (innerIframe && typeof kino.browser?.capture === "function") {
             logInfo("capture_txt_iframe", { host: innerIframe.split("/")[2] || "" });
             const cap = await captureUrlWithHints(innerIframe, refererUrl, streamUa, { withCookieWait: false });
-            const picked = pickCapturedMedia(cap, innerIframe, streamUa);
+            const picked = await selectBestCapturedStream(cap, cap?.finalUrl || innerIframe, streamUa);
             if (picked) return picked;
           }
         }
       } catch {
-        // continúa con el enlace .txt como manifiesto HLS directo si aplica
+        // continúa al iframe directo si existe
       }
-      if (/workers\.dev|master\.txt/i.test(streamUrl)) {
-        return {
-          url: streamUrl,
-          mime: "application/x-mpegURL",
-          headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
-        };
-      }
-    } else {
-      return {
-        url: streamUrl,
-        mime: inferMime(streamUrl),
-        headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
-      };
     }
   }
 
@@ -583,7 +799,7 @@ async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
   if (iframeUrl && typeof kino.browser?.capture === "function") {
     logInfo("capture_iframe", { host: iframeUrl.split("/")[2] || "" });
     const cap = await captureUrlWithHints(iframeUrl, refererUrl, streamUa, { withCookieWait: false });
-    const picked = pickCapturedMedia(cap, iframeUrl, streamUa);
+    const picked = await selectBestCapturedStream(cap, cap?.finalUrl || iframeUrl, streamUa);
     if (picked) return picked;
   }
 
@@ -681,10 +897,19 @@ async function resolveBingeApiRef(decoded) {
       throw err;
     }
   }
-  const picked = pickCapturedMedia(cap, `${BINGEAPI_BASE}/`, streamUa);
+  const picked = await selectBestCapturedStream(cap, cap?.finalUrl || `${BINGEAPI_BASE}/`, streamUa);
   if (!picked) {
-    logInfo("bingeapi_empty", { tmdbId: decoded.tmdbId });
-    throw kino.error("unavailable", "bingeapi capture returned no url");
+    logInfo("bingeapi_empty", {
+      tmdbId: decoded.tmdbId,
+      mediaCount: Array.isArray(cap?.media) ? cap.media.length : 0,
+      reqCount: Array.isArray(cap?.requests) ? cap.requests.length : 0,
+    });
+    throw kino.error("unavailable", "bingeapi capture returned no valid stream", {
+      userMessage: pickText(
+        "Este título aún no tiene una fuente de video válida disponible.",
+        "No valid playable video stream is available for this title yet."
+      ),
+    });
   }
 
   const subs = Array.isArray(cap?.subtitles)
@@ -815,7 +1040,18 @@ export async function resolve(ref) {
     usedCachedHtml = true;
   }
 
-  const ticket = extractTicketFromHtml(html);
+  let ticket = extractTicketFromHtml(html);
+  if (!ticket && !playBlocked) {
+    const cachedHtml = getVerifiedPlayHtml(playUrl);
+    if (cachedHtml) {
+      const cachedTicket = extractTicketFromHtml(cachedHtml);
+      if (cachedTicket) {
+        ticket = cachedTicket;
+        html = cachedHtml;
+        usedCachedHtml = true;
+      }
+    }
+  }
   const { f, fn, subId } = pickSourceQueryParams(html);
   const envOk = await ensurePlayerEnv(playUrl);
   const streamUa = getEffectiveUserAgent();
@@ -832,13 +1068,14 @@ export async function resolve(ref) {
   const alternatives = [];
   let primaryStream = null;
 
-  if (ticket) {
+  if (!playBlocked || ticket) {
     try {
       const playerHeaders = buildHeaders({
         Accept: "application/json, text/plain, */*",
         Referer: playUrl,
         "X-BB-Player": "1",
-        "X-BB-Ticket": ticket,
+        "X-Requested-With": "XMLHttpRequest",
+        ...(ticket ? { "X-BB-Ticket": ticket } : {}),
       });
       const qsParts = [
         `slug=${encodeURIComponent(slug)}`,
@@ -857,7 +1094,7 @@ export async function resolve(ref) {
       });
       mergeSetCookiesFromResponse(srcRes);
       let parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-      logInfo("resolve_sources_bare", { status: srcRes.status, count: parsed.length });
+      logInfo("resolve_sources_bare", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
 
       if ((!srcRes.ok || parsed.length === 0) && qsParts) {
         srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
@@ -867,20 +1104,33 @@ export async function resolve(ref) {
         });
         mergeSetCookiesFromResponse(srcRes);
         parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-        logInfo("resolve_sources_qs", { status: srcRes.status, count: parsed.length });
+        logInfo("resolve_sources_qs", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
       }
 
       for (let i = 0; i < parsed.length && i < 8; i++) {
         const srv = parsed[i];
         if (!primaryStream) {
           if (srv.direct) {
-            primaryStream = {
-              url: srv.direct,
-              mime: inferMime(srv.direct),
-              headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
-              label: srv.label,
-            };
-            continue;
+            const directCheck = await verifyStreamCandidate(
+              {
+                url: srv.direct,
+                mime: inferMime(srv.direct),
+                headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
+              },
+              `${BASE_URL}/`,
+              streamUa
+            );
+            if (directCheck.ok || !directCheck.explicitReject) {
+              primaryStream = {
+                ...(directCheck.stream || {
+                  url: srv.direct,
+                  mime: inferMime(srv.direct),
+                  headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
+                }),
+                label: srv.label,
+              };
+              continue;
+            }
           }
           if (srv.src) {
             const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
@@ -890,7 +1140,7 @@ export async function resolve(ref) {
                 Accept: "*/*",
                 Referer: playUrl,
                 "X-BB-Player": "1",
-                "X-BB-Ticket": ticket,
+                ...(ticket ? { "X-BB-Ticket": ticket } : {}),
               }),
               timeoutMs: 10000,
             });
@@ -948,19 +1198,28 @@ export async function resolve(ref) {
   }
 
   if (!primaryStream && directHtmlUrl) {
-    primaryStream = {
-      url: directHtmlUrl,
-      mime: inferMime(directHtmlUrl),
-      headers: { Referer: playUrl, "User-Agent": streamUa },
-      label: `${PLUGIN_NAME} Directo`,
-    };
+    const htmlCheck = await verifyStreamCandidate(
+      {
+        url: directHtmlUrl,
+        mime: inferMime(directHtmlUrl),
+        headers: { Referer: playUrl, "User-Agent": streamUa },
+      },
+      playUrl,
+      streamUa
+    );
+    if (htmlCheck.ok) {
+      primaryStream = {
+        ...htmlCheck.stream,
+        label: `${PLUGIN_NAME} Directo`,
+      };
+    }
   }
 
   if (!primaryStream && directHtmlIframe && typeof kino.browser?.capture === "function") {
     try {
       logInfo("resolve_html_iframe", { host: directHtmlIframe.split("/")[2] || "" });
       const cap = await captureUrlWithHints(directHtmlIframe, playUrl, streamUa, { withCookieWait: false });
-      const picked = pickCapturedMedia(cap, directHtmlIframe, streamUa);
+      const picked = await selectBestCapturedStream(cap, cap?.finalUrl || directHtmlIframe, streamUa);
       if (picked) {
         primaryStream = {
           ...picked,
@@ -984,14 +1243,15 @@ export async function resolve(ref) {
     if (tmdbId) {
       try {
         return await resolveBingeApiRef({ mediaKind, tmdbId, season, episode });
-      } catch {
+      } catch (err) {
+        if (err?.code === "auth_required") throw err;
         // continúa al error informativo
       }
     }
     throw kino.error("unavailable", "no playable stream extracted", {
       userMessage: pickText(
-        "No se pudo obtener el enlace de video desde los servidores activos.",
-        "Could not extract a playable stream from active servers."
+        "No se pudo obtener un enlace de video reproducible desde los servidores activos.",
+        "Could not extract a valid playable stream from active servers."
       ),
     });
   }

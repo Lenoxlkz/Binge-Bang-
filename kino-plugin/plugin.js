@@ -308,12 +308,13 @@ function isPlayResponseBlocked(res, html) {
 function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
   const patterns = [
+    /<meta\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bcontent=["']([^"']{8,1024})["'])[^>]*>/i,
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
-    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /data-ticket=["']([A-Za-z0-9._~-]{16,512})["']/i
+    /["'](?:x-bb-ticket|bb-ticket|bbTicket|playerTicket)["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /\b(?:bbTicket|playerTicket|ticket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-(?:bb-)?ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i
   ];
   for (const re of patterns) {
     const m = re.exec(html);
@@ -455,7 +456,7 @@ function condenseVerifiedHtml(html) {
   }
   const scriptMatches = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
   for (const s of scriptMatches) {
-    if (/ticket|bb-ticket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
+    if (/ticket|bb-ticket|x-bb-ticket|bbTicket|playerTicket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
       parts.push(s.slice(0, 6e3));
     }
   }
@@ -890,6 +891,19 @@ function getConfigStr(key, fallback = "") {
   }
   return fallback;
 }
+function normalizeDiscoverGenreForKind(genreId, apiKind) {
+  const g = String(genreId || "").trim();
+  if (!g) return "";
+  if (apiKind === "tv") {
+    if (g === "28" || g === "12") return "10759";
+    if (g === "878" || g === "14") return "10765";
+    if (g === "10752") return "10768";
+  } else {
+    if (g === "10759") return "28";
+    if (g === "10765") return "878";
+  }
+  return g;
+}
 function inferMime(url) {
   const raw = String(url || "");
   const clean = raw.split("?")[0].toLowerCase();
@@ -1090,20 +1104,25 @@ async function browse(ref, cursor) {
     const parts = rawRef.split(":");
     const kind = parts[1] === "tv" || parts[1] === "series" ? "tv" : "movie";
     const sort = parts[2] || "popularity.desc";
-    const genre = parts[3] || "";
-    const provider = parts[4] || "";
+    const rawGenre = parts[3] || "";
+    const apiGenre = normalizeDiscoverGenreForKind(rawGenre, kind);
+    const provider = parts[4] && parts[4] !== "all" ? parts[4] : "";
     const qs = [
       `page=${page}`,
       `sort=${encodeURIComponent(sort)}`,
-      genre ? `genre=${encodeURIComponent(genre)}` : "",
+      apiGenre ? `genres=${encodeURIComponent(apiGenre)}` : "",
       provider ? `provider=${encodeURIComponent(provider)}` : ""
     ].filter(Boolean).join("&");
     const data2 = await apiGetJson(`/api/discover/${kind}?${qs}`, {
       referer: `${BASE_URL}/explore`
     });
+    const rawResults = Array.isArray(data2?.results) ? data2.results : Array.isArray(data2?.items) ? data2.items : [];
     const items2 = mapListResults(data2, kind);
-    const totalPages2 = Number(data2?.total_pages || data2?.totalPages || 0);
-    const hasMore2 = totalPages2 ? page < totalPages2 : items2.length >= 18;
+    const totalPages2 = Number(
+      data2?.total_pages ?? data2?.totalPages ?? data2?.pages ?? data2?.pagination?.total_pages ?? data2?.pagination?.totalPages ?? 0
+    );
+    const explicitMore = typeof data2?.has_more === "boolean" ? data2.has_more : typeof data2?.hasMore === "boolean" ? data2.hasMore : null;
+    const hasMore2 = totalPages2 > 0 ? page < totalPages2 : explicitMore !== null ? explicitMore : rawResults.length >= 10 || items2.length >= 10;
     return {
       items: items2,
       next: hasMore2 && page < 25 ? String(page + 1) : void 0
@@ -1204,36 +1223,191 @@ async function episodes(ref) {
   }
   return { series, episodes: episodesOut };
 }
-function pickCapturedMedia(cap, fallbackReferer, fallbackUa) {
-  if (!cap || typeof cap !== "object") return null;
+var DISALLOWED_STREAM_EXT_RE = /\.(?:ts|m4s|mp3|aac|js|mjs|css|html?|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|vtt|srt|ass|json)(?:\?|$)/i;
+var AD_HOST_RE = /(?:doubleclick|googlesyndication|google-analytics|googletagmanager|facebook\.net|histats|popads|exoclick|adservice)/i;
+function isCandidateStreamUrl(url) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return false;
+  if (DISALLOWED_STREAM_EXT_RE.test(url)) return false;
+  if (AD_HOST_RE.test(url)) return false;
+  return /\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?|$)/i.test(url) || /master\.txt(?:\?|$)/i.test(url) || /workers\.dev\/[^\s]+\.txt(?:\?|$)/i.test(url) || /videoplayback/i.test(url) || /\/hls\//i.test(url);
+}
+function scoreCandidateUrl(url) {
+  const low = String(url || "").split("?")[0].toLowerCase();
+  if (low.endsWith(".m3u8")) {
+    if (/(?:master|index|playlist)\.m3u8$/i.test(low)) return 100;
+    return 90;
+  }
+  if (low.endsWith(".mpd")) return 85;
+  if (low.endsWith(".mp4") || low.endsWith(".webm") || /videoplayback/i.test(url)) return 80;
+  if (low.endsWith("master.txt")) return 60;
+  if (/workers\.dev\/.+\.txt$/i.test(low)) return 55;
+  if (/\/hls\//i.test(low)) return 40;
+  return 10;
+}
+function originOfUrl(url) {
+  const m = /^(https?:\/\/[^/]+)/i.exec(String(url || ""));
+  return m ? m[1] : "";
+}
+function normalizeCandidateHeaders(rawHeaders, fallbackReferer, fallbackUa) {
+  const base = {};
+  if (rawHeaders && typeof rawHeaders === "object") {
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (typeof v === "string" && v.trim()) {
+        base[k] = v.trim();
+      }
+    }
+  }
+  if (!base.Referer && !base.referer && fallbackReferer) {
+    base.Referer = fallbackReferer;
+  }
+  if (!base["User-Agent"] && !base["user-agent"] && fallbackUa) {
+    base["User-Agent"] = fallbackUa;
+  }
+  return base;
+}
+function collectCapturedCandidates(cap, fallbackReferer, fallbackUa) {
+  if (!cap || typeof cap !== "object") return [];
+  const list = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pushCandidate = (url, mime, rawHeaders) => {
+    if (!isCandidateStreamUrl(url) || seen.has(url)) return;
+    seen.add(url);
+    list.push({
+      url,
+      mime: mime || inferMime(url),
+      headers: normalizeCandidateHeaders(rawHeaders, fallbackReferer, fallbackUa),
+      score: scoreCandidateUrl(url)
+    });
+  };
   const mediaList = Array.isArray(cap.media) ? cap.media : [];
-  const firstMedia = mediaList.find((m) => m && typeof m.url === "string" && /^https?:\/\//i.test(m.url));
-  if (firstMedia) {
-    return {
-      url: firstMedia.url,
-      mime: firstMedia.mime || inferMime(firstMedia.url),
-      headers: firstMedia.headers && Object.keys(firstMedia.headers).length ? firstMedia.headers : { Referer: fallbackReferer, "User-Agent": fallbackUa }
-    };
+  for (const m of mediaList) {
+    if (m && typeof m.url === "string") {
+      pushCandidate(m.url, m.mime, m.headers);
+    }
   }
   const reqList = Array.isArray(cap.requests) ? cap.requests : [];
-  const reqHit = reqList.find(
-    (r) => r && typeof r.url === "string" && /^https?:\/\//i.test(r.url) && (/\.(m3u8|mpd|mp4)(\?|$)/i.test(r.url) || /master\.txt|workers\.dev\/[^\s]+\.txt/i.test(r.url))
-  );
-  if (reqHit) {
-    return {
-      url: reqHit.url,
-      mime: inferMime(reqHit.url),
-      headers: reqHit.headers && Object.keys(reqHit.headers).length ? reqHit.headers : { Referer: fallbackReferer, "User-Agent": fallbackUa }
-    };
+  for (const r of reqList) {
+    if (r && typeof r.url === "string") {
+      pushCandidate(r.url, void 0, r.headers);
+    }
   }
-  if (typeof cap.url === "string" && /^https?:\/\//i.test(cap.url)) {
-    return {
-      url: cap.url,
-      mime: inferMime(cap.url),
-      headers: cap.headers || { Referer: fallbackReferer, "User-Agent": fallbackUa }
-    };
+  if (typeof cap.url === "string") {
+    pushCandidate(cap.url, cap.mime, cap.headers);
   }
-  return null;
+  return list.sort((a, b) => b.score - a.score);
+}
+function looksLikeHtmlOrError(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) return false;
+  return trimmed.startsWith("<!doctype") || trimmed.startsWith("<html") || trimmed.startsWith("<head") || trimmed.startsWith("<body") || trimmed.includes("just a moment") || trimmed.includes("attention required") || trimmed.includes("<title>404") || trimmed.includes("<title>403");
+}
+async function verifyStreamCandidate(candidate, fallbackReferer, streamUa, depth = 0) {
+  if (!candidate || typeof candidate.url !== "string") return { ok: false, explicitReject: true };
+  const url = candidate.url;
+  const mime = candidate.mime || inferMime(url);
+  const headers = normalizeCandidateHeaders(candidate.headers, fallbackReferer, streamUa);
+  if (typeof kino?.fetch !== "function") {
+    return { ok: true, verified: true, stream: { url, mime, headers } };
+  }
+  const isManifestLike = mime === "application/x-mpegURL" || mime === "application/dash+xml" || /\.(?:m3u8|mpd|txt)(?:\?|$)/i.test(url) || /\/hls\//i.test(url);
+  if (!isManifestLike) {
+    return { ok: true, verified: false, stream: { url, mime, headers } };
+  }
+  const refHeader = headers.Referer || headers.referer || fallbackReferer || `${BASE_URL}/`;
+  const originHeader = headers.Origin || headers.origin || originOfUrl(refHeader);
+  const attemptHeadersList = [
+    { Accept: "*/*", ...headers },
+    ...originHeader && !(headers.Origin || headers.origin) ? [{ Accept: "*/*", ...headers, Origin: originHeader, Referer: refHeader }] : []
+  ];
+  let lastStatus = 0;
+  let explicitReject = false;
+  for (let i = 0; i < attemptHeadersList.length; i++) {
+    try {
+      const res = await kino.fetch(url, {
+        cookies: false,
+        headers: attemptHeadersList[i],
+        timeoutMs: 7e3
+      });
+      lastStatus = Number(res?.status) || 0;
+      if (!res?.ok) {
+        if (lastStatus === 404 || lastStatus === 410) {
+          explicitReject = true;
+          break;
+        }
+        continue;
+      }
+      const contentType = String(res?.headers?.["content-type"] || "").toLowerCase();
+      const body = typeof res.text === "function" ? res.text() : "";
+      if (/#EXTM3U|#EXT-X-/i.test(body)) {
+        return {
+          ok: true,
+          verified: true,
+          stream: {
+            url,
+            mime: "application/x-mpegURL",
+            headers: attemptHeadersList[i]
+          }
+        };
+      }
+      if (/<MPD\b/i.test(body)) {
+        return {
+          ok: true,
+          verified: true,
+          stream: {
+            url,
+            mime: "application/dash+xml",
+            headers: attemptHeadersList[i]
+          }
+        };
+      }
+      if (depth < 1) {
+        const innerUrl = extractPlayableUrlFromText(body);
+        if (innerUrl && innerUrl !== url && isCandidateStreamUrl(innerUrl)) {
+          const innerCheck = await verifyStreamCandidate(
+            {
+              url: innerUrl,
+              mime: inferMime(innerUrl),
+              headers: { Referer: refHeader, "User-Agent": streamUa }
+            },
+            refHeader,
+            streamUa,
+            depth + 1
+          );
+          if (innerCheck.ok) return innerCheck;
+        }
+      }
+      if (contentType.includes("text/html") || looksLikeHtmlOrError(body) || body.trim().length > 0) {
+        logInfo("stream_probe_malformed", {
+          status: lastStatus,
+          contentType: contentType.slice(0, 40),
+          sample: body.trim().slice(0, 60)
+        });
+        explicitReject = true;
+        break;
+      }
+    } catch {
+    }
+  }
+  return { ok: false, explicitReject, status: lastStatus, candidate: { url, mime, headers } };
+}
+async function selectBestCapturedStream(cap, fallbackReferer, streamUa) {
+  const candidates = collectCapturedCandidates(cap, fallbackReferer, streamUa);
+  if (!candidates.length) return null;
+  let backupExplicit = null;
+  for (let i = 0; i < candidates.length && i < 8; i++) {
+    const c = candidates[i];
+    const check = await verifyStreamCandidate(c, fallbackReferer, streamUa);
+    if (check.ok && check.verified) {
+      return check.stream;
+    }
+    if (check.ok && !backupExplicit) {
+      backupExplicit = check.stream;
+    } else if (!check.explicitReject && !backupExplicit && /\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?|$)/i.test(c.url) && check.status !== 404 && check.status !== 410) {
+      backupExplicit = { url: c.url, mime: c.mime, headers: c.headers };
+    }
+  }
+  return backupExplicit;
 }
 async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false, alsoMatch = null } = {}) {
   if (typeof kino.browser?.capture !== "function") return null;
@@ -1252,12 +1426,11 @@ async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookie
     timeoutMs: 14e3
   };
   if (kino.browser.captureAll === true) {
+    captureOpts.captureAll = true;
     if (Array.isArray(alsoMatch) && alsoMatch.length) {
-      captureOpts.captureAll = true;
       captureOpts.alsoMatch = alsoMatch;
     }
     if (withCookieWait) {
-      captureOpts.captureAll = true;
       captureOpts.waitForCookie = "cf_clearance";
     }
   }
@@ -1266,8 +1439,17 @@ async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookie
 async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
   const streamUrl = extractPlayableUrlFromText(bodyText);
   if (streamUrl) {
-    const isTxtManifest = /\.txt(?:\?|$)/i.test(streamUrl);
-    if (isTxtManifest) {
+    const check = await verifyStreamCandidate(
+      {
+        url: streamUrl,
+        mime: inferMime(streamUrl),
+        headers: { Origin: BASE_URL, Referer: `${BASE_URL}/`, "User-Agent": streamUa }
+      },
+      `${BASE_URL}/`,
+      streamUa
+    );
+    if (check.ok) return check.stream;
+    if (/\.txt(?:\?|$)/i.test(streamUrl)) {
       try {
         const probeRes = await kino.fetch(streamUrl, {
           cookies: false,
@@ -1276,56 +1458,26 @@ async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
             Origin: BASE_URL,
             Referer: `${BASE_URL}/`
           }),
-          timeoutMs: 1e4
+          timeoutMs: 8e3
         });
-        logInfo("resolve_txt_probe", { status: probeRes?.status, ok: Boolean(probeRes?.ok) });
         if (probeRes?.ok) {
-          const probeText = probeRes.text();
-          if (/#EXTM3U|#EXT-X-/i.test(probeText)) {
-            return {
-              url: streamUrl,
-              mime: "application/x-mpegURL",
-              headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
-            };
-          }
-          const innerStream = extractPlayableUrlFromText(probeText);
-          if (innerStream && !/\.txt(?:\?|$)/i.test(innerStream)) {
-            return {
-              url: innerStream,
-              mime: inferMime(innerStream),
-              headers: { Referer: streamUrl, "User-Agent": streamUa }
-            };
-          }
-          const innerIframe = extractIframeUrlFromText(probeText);
+          const innerIframe = extractIframeUrlFromText(probeRes.text());
           if (innerIframe && typeof kino.browser?.capture === "function") {
             logInfo("capture_txt_iframe", { host: innerIframe.split("/")[2] || "" });
             const cap = await captureUrlWithHints(innerIframe, refererUrl, streamUa, { withCookieWait: false });
-            const picked = pickCapturedMedia(cap, innerIframe, streamUa);
+            const picked = await selectBestCapturedStream(cap, cap?.finalUrl || innerIframe, streamUa);
             if (picked) return picked;
           }
         }
       } catch {
       }
-      if (/workers\.dev|master\.txt/i.test(streamUrl)) {
-        return {
-          url: streamUrl,
-          mime: "application/x-mpegURL",
-          headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
-        };
-      }
-    } else {
-      return {
-        url: streamUrl,
-        mime: inferMime(streamUrl),
-        headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
-      };
     }
   }
   const iframeUrl = extractIframeUrlFromText(bodyText);
   if (iframeUrl && typeof kino.browser?.capture === "function") {
     logInfo("capture_iframe", { host: iframeUrl.split("/")[2] || "" });
     const cap = await captureUrlWithHints(iframeUrl, refererUrl, streamUa, { withCookieWait: false });
-    const picked = pickCapturedMedia(cap, iframeUrl, streamUa);
+    const picked = await selectBestCapturedStream(cap, cap?.finalUrl || iframeUrl, streamUa);
     if (picked) return picked;
   }
   return null;
@@ -1407,10 +1559,19 @@ async function resolveBingeApiRef(decoded) {
       throw err;
     }
   }
-  const picked = pickCapturedMedia(cap, `${BINGEAPI_BASE}/`, streamUa);
+  const picked = await selectBestCapturedStream(cap, cap?.finalUrl || `${BINGEAPI_BASE}/`, streamUa);
   if (!picked) {
-    logInfo("bingeapi_empty", { tmdbId: decoded.tmdbId });
-    throw kino.error("unavailable", "bingeapi capture returned no url");
+    logInfo("bingeapi_empty", {
+      tmdbId: decoded.tmdbId,
+      mediaCount: Array.isArray(cap?.media) ? cap.media.length : 0,
+      reqCount: Array.isArray(cap?.requests) ? cap.requests.length : 0
+    });
+    throw kino.error("unavailable", "bingeapi capture returned no valid stream", {
+      userMessage: pickText(
+        "Este título aún no tiene una fuente de video válida disponible.",
+        "No valid playable video stream is available for this title yet."
+      )
+    });
   }
   const subs = Array.isArray(cap?.subtitles) ? cap.subtitles.map((s) => ({
     lang: s.lang || "es",
@@ -1518,7 +1679,18 @@ async function resolve(ref) {
     html = cachedHtml;
     usedCachedHtml = true;
   }
-  const ticket = extractTicketFromHtml(html);
+  let ticket = extractTicketFromHtml(html);
+  if (!ticket && !playBlocked) {
+    const cachedHtml = getVerifiedPlayHtml(playUrl);
+    if (cachedHtml) {
+      const cachedTicket = extractTicketFromHtml(cachedHtml);
+      if (cachedTicket) {
+        ticket = cachedTicket;
+        html = cachedHtml;
+        usedCachedHtml = true;
+      }
+    }
+  }
   const { f, fn, subId } = pickSourceQueryParams(html);
   const envOk = await ensurePlayerEnv(playUrl);
   const streamUa = getEffectiveUserAgent();
@@ -1533,13 +1705,14 @@ async function resolve(ref) {
   const directHtmlIframe = extractIframeUrlFromText(html);
   const alternatives = [];
   let primaryStream = null;
-  if (ticket) {
+  if (!playBlocked || ticket) {
     try {
       const playerHeaders = buildHeaders({
         Accept: "application/json, text/plain, */*",
         Referer: playUrl,
         "X-BB-Player": "1",
-        "X-BB-Ticket": ticket
+        "X-Requested-With": "XMLHttpRequest",
+        ...ticket ? { "X-BB-Ticket": ticket } : {}
       });
       const qsParts = [
         `slug=${encodeURIComponent(slug)}`,
@@ -1555,7 +1728,7 @@ async function resolve(ref) {
       });
       mergeSetCookiesFromResponse(srcRes);
       let parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-      logInfo("resolve_sources_bare", { status: srcRes.status, count: parsed.length });
+      logInfo("resolve_sources_bare", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
       if ((!srcRes.ok || parsed.length === 0) && qsParts) {
         srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
           cookies: false,
@@ -1564,19 +1737,32 @@ async function resolve(ref) {
         });
         mergeSetCookiesFromResponse(srcRes);
         parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-        logInfo("resolve_sources_qs", { status: srcRes.status, count: parsed.length });
+        logInfo("resolve_sources_qs", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
       }
       for (let i = 0; i < parsed.length && i < 8; i++) {
         const srv = parsed[i];
         if (!primaryStream) {
           if (srv.direct) {
-            primaryStream = {
-              url: srv.direct,
-              mime: inferMime(srv.direct),
-              headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa },
-              label: srv.label
-            };
-            continue;
+            const directCheck = await verifyStreamCandidate(
+              {
+                url: srv.direct,
+                mime: inferMime(srv.direct),
+                headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
+              },
+              `${BASE_URL}/`,
+              streamUa
+            );
+            if (directCheck.ok || !directCheck.explicitReject) {
+              primaryStream = {
+                ...directCheck.stream || {
+                  url: srv.direct,
+                  mime: inferMime(srv.direct),
+                  headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
+                },
+                label: srv.label
+              };
+              continue;
+            }
           }
           if (srv.src) {
             const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
@@ -1586,7 +1772,7 @@ async function resolve(ref) {
                 Accept: "*/*",
                 Referer: playUrl,
                 "X-BB-Player": "1",
-                "X-BB-Ticket": ticket
+                ...ticket ? { "X-BB-Ticket": ticket } : {}
               }),
               timeoutMs: 1e4
             });
@@ -1641,18 +1827,27 @@ async function resolve(ref) {
     }
   }
   if (!primaryStream && directHtmlUrl) {
-    primaryStream = {
-      url: directHtmlUrl,
-      mime: inferMime(directHtmlUrl),
-      headers: { Referer: playUrl, "User-Agent": streamUa },
-      label: `${PLUGIN_NAME} Directo`
-    };
+    const htmlCheck = await verifyStreamCandidate(
+      {
+        url: directHtmlUrl,
+        mime: inferMime(directHtmlUrl),
+        headers: { Referer: playUrl, "User-Agent": streamUa }
+      },
+      playUrl,
+      streamUa
+    );
+    if (htmlCheck.ok) {
+      primaryStream = {
+        ...htmlCheck.stream,
+        label: `${PLUGIN_NAME} Directo`
+      };
+    }
   }
   if (!primaryStream && directHtmlIframe && typeof kino.browser?.capture === "function") {
     try {
       logInfo("resolve_html_iframe", { host: directHtmlIframe.split("/")[2] || "" });
       const cap = await captureUrlWithHints(directHtmlIframe, playUrl, streamUa, { withCookieWait: false });
-      const picked = pickCapturedMedia(cap, directHtmlIframe, streamUa);
+      const picked = await selectBestCapturedStream(cap, cap?.finalUrl || directHtmlIframe, streamUa);
       if (picked) {
         primaryStream = {
           ...picked,
@@ -1674,13 +1869,14 @@ async function resolve(ref) {
     if (tmdbId) {
       try {
         return await resolveBingeApiRef({ mediaKind, tmdbId, season, episode });
-      } catch {
+      } catch (err) {
+        if (err?.code === "auth_required") throw err;
       }
     }
     throw kino.error("unavailable", "no playable stream extracted", {
       userMessage: pickText(
-        "No se pudo obtener el enlace de video desde los servidores activos.",
-        "Could not extract a playable stream from active servers."
+        "No se pudo obtener un enlace de video reproducible desde los servidores activos.",
+        "Could not extract a valid playable stream from active servers."
       )
     });
   }
@@ -2131,29 +2327,60 @@ function writeHomeCache(bundle) {
   if (!bundle || typeof bundle !== "object") return;
   storageSetJson(STORAGE_HOME_CACHE_KEY, bundle, { ttlMs: SCREEN_CACHE_TTL_MS });
 }
+function normalizeProvider(val) {
+  const s = String(val || "").trim();
+  return !s || s === "all" ? "" : s;
+}
+function normalizeDiscoverGenreForKind2(genreId, apiKind) {
+  const g = String(genreId || "").trim();
+  if (!g) return "";
+  if (apiKind === "tv") {
+    if (g === "28" || g === "12") return "10759";
+    if (g === "878" || g === "14") return "10765";
+    if (g === "10752") return "10768";
+  } else {
+    if (g === "10759") return "28";
+    if (g === "10765") return "878";
+  }
+  return g;
+}
 function readCatalogCache(state) {
   if (Array.isArray(state?.catalogItems)) {
     return {
       kind: state.catKind || "movie",
-      provider: state.catProvider || "",
+      provider: normalizeProvider(state.catProvider),
       sort: state.catSort || "popularity.desc",
-      genre: state.catGenre || "",
+      genre: String(state.catGenre || ""),
+      page: Number(state.catalogPage) || 1,
+      hasMore: typeof state.catalogHasMore === "boolean" ? state.catalogHasMore : state.catalogItems.length > 0 && state.catalogItems.length < CATALOG_MAX_ITEMS,
       items: state.catalogItems
     };
   }
   const cached = storageGetJson(STORAGE_CATALOG_CACHE_KEY);
-  if (cached && Array.isArray(cached.items)) return cached;
+  if (cached && Array.isArray(cached.items)) {
+    return {
+      kind: cached.kind || "movie",
+      provider: normalizeProvider(cached.provider),
+      sort: cached.sort || "popularity.desc",
+      genre: String(cached.genre || ""),
+      page: Number(cached.page) || 1,
+      hasMore: typeof cached.hasMore === "boolean" ? cached.hasMore : cached.items.length > 0 && cached.items.length < CATALOG_MAX_ITEMS,
+      items: cached.items
+    };
+  }
   return null;
 }
-function writeCatalogCache({ kind, provider, sort, genre, items }) {
+function writeCatalogCache({ kind, provider, sort, genre, page = 1, hasMore = false, items }) {
   const cleanItems = (Array.isArray(items) ? items : []).slice(0, CATALOG_MAX_ITEMS).map((it) => trimItemForState(it, { keepBackdrop: false })).filter(Boolean);
   storageSetJson(
     STORAGE_CATALOG_CACHE_KEY,
     {
       kind: kind || "movie",
-      provider: provider || "",
+      provider: normalizeProvider(provider),
       sort: sort || "popularity.desc",
-      genre: genre || "",
+      genre: String(genre || ""),
+      page: Math.max(1, Number(page) || 1),
+      hasMore: Boolean(hasMore) && cleanItems.length < CATALOG_MAX_ITEMS,
       items: cleanItems
     },
     { ttlMs: SCREEN_DATA_TTL_MS }
@@ -2163,15 +2390,33 @@ function writeCatalogCache({ kind, provider, sort, genre, items }) {
 function readCalendarCache(state) {
   if (Array.isArray(state?.calendarDays)) return state.calendarDays;
   const cached = storageGetJson(STORAGE_CALENDAR_CACHE_KEY);
-  return Array.isArray(cached) ? cached : [];
+  if (Array.isArray(cached)) return cached;
+  if (cached && Array.isArray(cached.days)) return cached.days;
+  return [];
 }
-function writeCalendarCache(days) {
+function readCalendarMeta(state) {
+  const cached = storageGetJson(STORAGE_CALENDAR_CACHE_KEY);
+  const week = Number(
+    state?.calendarWeek ?? (cached && !Array.isArray(cached) ? cached.week : void 0) ?? 0
+  );
+  const cachedHasMore = typeof state?.calendarHasMore === "boolean" ? state.calendarHasMore : cached && !Array.isArray(cached) && typeof cached.hasMore === "boolean" ? cached.hasMore : void 0;
+  return {
+    week: Number.isFinite(week) ? week : 0,
+    hasMore: cachedHasMore
+  };
+}
+function writeCalendarCache(days, meta = {}) {
   const cleanDays = (Array.isArray(days) ? days : []).slice(0, MAX_CALENDAR_DAYS).map((d) => ({
     isoDate: d.isoDate,
     date: d.date,
     items: (Array.isArray(d.items) ? d.items : []).slice(0, MAX_CALENDAR_ITEMS_PER_DAY).map((it) => trimItemForState(it, { keepBackdrop: false })).filter(Boolean)
   })).filter((d) => d.items.length > 0);
-  storageSetJson(STORAGE_CALENDAR_CACHE_KEY, cleanDays, { ttlMs: SCREEN_DATA_TTL_MS });
+  const payload = meta && (meta.week !== void 0 || meta.hasMore !== void 0) ? {
+    days: cleanDays,
+    week: Number(meta.week) || 0,
+    hasMore: typeof meta.hasMore === "boolean" ? meta.hasMore : true
+  } : cleanDays;
+  storageSetJson(STORAGE_CALENDAR_CACHE_KEY, payload, { ttlMs: SCREEN_DATA_TTL_MS });
   return cleanDays;
 }
 function readSearchCache(state) {
@@ -2291,22 +2536,30 @@ async function fetchExploreBundle() {
 }
 async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
   const k = kind === "series" || kind === "tv" ? "tv" : "movie";
-  const cleanProvider = provider && provider !== "all" ? provider : "";
+  const currentPage = Math.max(1, Number(page) || 1);
+  const cleanProvider = normalizeProvider(provider);
+  const apiGenre = normalizeDiscoverGenreForKind2(genre, k);
   const qs = [
-    `page=${Math.max(1, Number(page) || 1)}`,
+    `page=${currentPage}`,
     `sort=${encodeURIComponent(sort || "popularity.desc")}`,
-    genre ? `genre=${encodeURIComponent(genre)}` : "",
+    apiGenre ? `genres=${encodeURIComponent(apiGenre)}` : "",
     cleanProvider ? `provider=${encodeURIComponent(cleanProvider)}` : ""
   ].filter(Boolean).join("&");
   const data = await apiGetJson(`/api/discover/${k}?${qs}`, {
     referer: `${BASE_URL}/explore`,
     timeoutMs: 1e4
   });
-  const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT, { keepBackdrop: false });
+  const rawResults = Array.isArray(data?.results) ? data.results : Array.isArray(data?.items) ? data.items : [];
+  const totalPages = Number(
+    data?.total_pages ?? data?.totalPages ?? data?.pages ?? data?.pagination?.total_pages ?? data?.pagination?.totalPages ?? 0
+  );
+  const explicitMore = typeof data?.has_more === "boolean" ? data.has_more : typeof data?.hasMore === "boolean" ? data.hasMore : null;
+  const items = mapStateItems(rawResults, k, CATALOG_PAGE_LIMIT, { keepBackdrop: false });
+  const hasMore = totalPages > 0 ? currentPage < totalPages : explicitMore !== null ? explicitMore : rawResults.length >= 10 || items.length >= 10;
   return {
     items,
-    hasMore: totalPages > 0 ? Number(page || 1) < totalPages : items.length >= 18
+    page: currentPage,
+    hasMore
   };
 }
 async function fetchCalendarDays(week = 0) {
@@ -2649,7 +2902,7 @@ function buildExploreBody({ data, loading, device, lang }) {
 function buildCatalogBody({ data, loading, device, lang }) {
   const isTv = device === "tv";
   const kind = data.catKind || "movie";
-  const provider = data.catProvider || "all";
+  const provider = normalizeProvider(data.catProvider) || "all";
   const sort = data.catSort || "popularity.desc";
   const genre = data.catGenre || "";
   const genreLabel = genre ? GENRES.find((g) => String(g.id) === String(genre)) : null;
@@ -2938,7 +3191,7 @@ function buildGenreBottomSheet({ filterText, lang }) {
         arg: ""
       }
     },
-    ...filtered.slice(0, 22).map((g) => ({
+    ...filtered.slice(0, 30).map((g) => ({
       type: "ListTile",
       title: pickText(g.es, g.en, lang),
       leading: { type: "Icon", name: "movie" },
@@ -3185,10 +3438,21 @@ async function screen(ctx = {}) {
   const searchResults = readSearchCache(state);
   const catalogCache = readCatalogCache(state);
   const catalogItems = catalogCache?.items || [];
+  const catalogPage = Number(state.catalogPage || catalogCache?.page) || 1;
+  const catalogHasMore = typeof state.catalogHasMore === "boolean" ? state.catalogHasMore : typeof catalogCache?.hasMore === "boolean" ? catalogCache.hasMore : catalogItems.length > 0 && catalogItems.length < CATALOG_MAX_ITEMS;
   const calendarDays = readCalendarCache(state);
+  const calendarMeta = readCalendarMeta(state);
   const renderData = {
     ...state,
     nav,
+    catKind: state.catKind || catalogCache?.kind || "movie",
+    catProvider: normalizeProvider(state.catProvider ?? catalogCache?.provider),
+    catSort: state.catSort || catalogCache?.sort || "popularity.desc",
+    catGenre: String(state.catGenre ?? catalogCache?.genre ?? ""),
+    catalogPage,
+    catalogHasMore,
+    calendarWeek: calendarMeta.week,
+    ...calendarMeta.hasMore !== void 0 ? { calendarHasMore: calendarMeta.hasMore } : {},
     trendingMovies: homeBundle?.trendingMovies || [],
     trendingTv: homeBundle?.trendingTv || [],
     movies4k: homeBundle?.movies4k || [],
@@ -3487,10 +3751,10 @@ async function screenEvent(event = {}) {
       const cachedCatalog = readCatalogCache(state);
       const cachedItems = cachedCatalog?.items || [];
       const currentKind = state.catKind || "movie";
-      const currentProvider = state.catProvider || "";
+      const currentProvider = normalizeProvider(state.catProvider);
       const currentSort = state.catSort || "popularity.desc";
-      const currentGenre = state.catGenre || "";
-      const filterMatch = cachedCatalog && cachedCatalog.kind === currentKind && cachedCatalog.provider === currentProvider && cachedCatalog.sort === currentSort && cachedCatalog.genre === currentGenre;
+      const currentGenre = String(state.catGenre || "");
+      const filterMatch = cachedCatalog && cachedCatalog.kind === currentKind && normalizeProvider(cachedCatalog.provider) === currentProvider && cachedCatalog.sort === currentSort && String(cachedCatalog.genre || "") === currentGenre;
       if (cachedItems.length === 0 || !filterMatch) {
         try {
           const res = await fetchCatalogResults({
@@ -3500,11 +3764,14 @@ async function screenEvent(event = {}) {
             provider: currentProvider,
             page: 1
           });
+          const hasMore = res.hasMore && res.items.length < CATALOG_MAX_ITEMS;
           const saved = writeCatalogCache({
             kind: currentKind,
             provider: currentProvider,
             sort: currentSort,
             genre: currentGenre,
+            page: 1,
+            hasMore,
             items: res.items
           });
           patch.catalogPage = 1;
@@ -3515,11 +3782,16 @@ async function screenEvent(event = {}) {
             provider: currentProvider,
             sort: currentSort,
             genre: currentGenre,
+            page: 1,
+            hasMore: false,
             items: []
           });
           patch.catalogPage = 1;
           patch.catalogHasMore = false;
         }
+      } else {
+        patch.catalogPage = Number(cachedCatalog.page) || 1;
+        patch.catalogHasMore = typeof cachedCatalog.hasMore === "boolean" ? cachedCatalog.hasMore && cachedItems.length < CATALOG_MAX_ITEMS : cachedItems.length < CATALOG_MAX_ITEMS;
       }
     }
     if (dest === "calendar") {
@@ -3527,14 +3799,18 @@ async function screenEvent(event = {}) {
       if (cachedCalendar.length === 0) {
         try {
           const cal = await fetchCalendarDays(0);
-          writeCalendarCache(cal.days);
+          writeCalendarCache(cal.days, { week: cal.week, hasMore: cal.hasMore });
           patch.calendarWeek = cal.week;
           patch.calendarHasMore = cal.hasMore;
         } catch {
-          writeCalendarCache([]);
+          writeCalendarCache([], { week: 0, hasMore: false });
           patch.calendarWeek = 0;
           patch.calendarHasMore = false;
         }
+      } else {
+        const meta = readCalendarMeta(state);
+        patch.calendarWeek = meta.week;
+        if (meta.hasMore !== void 0) patch.calendarHasMore = meta.hasMore;
       }
     }
     return { state: compactScreenState(state, patch) };
@@ -3579,9 +3855,9 @@ async function screenEvent(event = {}) {
   if (name === "catChange" || name === "loadCatalog" || name === "pickGenre") {
     const inputs = state.inputs || {};
     const catKind = inputs.cat_kind || state.catKind || "movie";
-    const catProvider = inputs.cat_provider ?? state.catProvider ?? "";
+    const catProvider = normalizeProvider(inputs.cat_provider ?? state.catProvider);
     const catSort = inputs.cat_sort || state.catSort || "popularity.desc";
-    const catGenre = name === "pickGenre" ? String(arg || "") : state.catGenre || "";
+    const catGenre = name === "pickGenre" ? String(arg || "") : String(state.catGenre || "");
     try {
       const res = await fetchCatalogResults({
         kind: catKind,
@@ -3590,11 +3866,14 @@ async function screenEvent(event = {}) {
         provider: catProvider,
         page: 1
       });
+      const nextHasMore = res.hasMore && res.items.length < CATALOG_MAX_ITEMS;
       const saved = writeCatalogCache({
         kind: catKind,
         provider: catProvider,
         sort: catSort,
         genre: catGenre,
+        page: 1,
+        hasMore: nextHasMore,
         items: res.items
       });
       return {
@@ -3604,6 +3883,7 @@ async function screenEvent(event = {}) {
           catProvider,
           catSort,
           catGenre,
+          ...name === "pickGenre" ? { genreFilter: "" } : {},
           catalogPage: 1,
           catalogHasMore: res.hasMore && saved.length < CATALOG_MAX_ITEMS
         })
@@ -3615,7 +3895,8 @@ async function screenEvent(event = {}) {
           catKind,
           catProvider,
           catSort,
-          catGenre
+          catGenre,
+          ...name === "pickGenre" ? { genreFilter: "" } : {}
         }),
         toast: {
           text: pickText("No se pudo actualizar el catálogo.", "Could not refresh catalog.", lang),
@@ -3625,8 +3906,10 @@ async function screenEvent(event = {}) {
     }
   }
   if (name === "loadMoreCatalog") {
-    const existing = readCatalogCache(state)?.items || [];
-    if (state.catalogHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
+    const catalogCache = readCatalogCache(state);
+    const existing = catalogCache?.items || [];
+    const effectiveHasMore = typeof state.catalogHasMore === "boolean" ? state.catalogHasMore : catalogCache?.hasMore;
+    if (effectiveHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
       return {
         state: compactScreenState(state, { catalogHasMore: false }),
         toast: {
@@ -3635,31 +3918,38 @@ async function screenEvent(event = {}) {
         }
       };
     }
-    const nextPage = (Number(state.catalogPage) || 1) + 1;
+    const catKind = state.catKind || catalogCache?.kind || "movie";
+    const catProvider = normalizeProvider(state.catProvider ?? catalogCache?.provider);
+    const catSort = state.catSort || catalogCache?.sort || "popularity.desc";
+    const catGenre = String(state.catGenre ?? catalogCache?.genre ?? "");
+    const nextPage = (Number(state.catalogPage || catalogCache?.page) || 1) + 1;
     try {
       const res = await fetchCatalogResults({
-        kind: state.catKind || "movie",
-        sort: state.catSort || "popularity.desc",
-        genre: state.catGenre || "",
-        provider: state.catProvider || "",
+        kind: catKind,
+        sort: catSort,
+        genre: catGenre,
+        provider: catProvider,
         page: nextPage
       });
       const seenIds = new Set(existing.map((it) => it.id));
       const added = res.items.filter((it) => it && !seenIds.has(it.id));
+      const catalogHasMore = added.length > 0 && res.hasMore && existing.length + added.length < CATALOG_MAX_ITEMS;
       const merged = writeCatalogCache({
-        kind: state.catKind || "movie",
-        provider: state.catProvider || "",
-        sort: state.catSort || "popularity.desc",
-        genre: state.catGenre || "",
+        kind: catKind,
+        provider: catProvider,
+        sort: catSort,
+        genre: catGenre,
+        page: nextPage,
+        hasMore: catalogHasMore,
         items: [...existing, ...added]
       });
-      const catalogHasMore = added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS;
+      const finalHasMore = catalogHasMore && merged.length < CATALOG_MAX_ITEMS;
       return {
         state: compactScreenState(state, {
           catalogPage: nextPage,
-          catalogHasMore
+          catalogHasMore: finalHasMore
         }),
-        ...!catalogHasMore ? {
+        ...!finalHasMore ? {
           toast: {
             text: pickText("No hay más que mostrar.", "No more to show.", lang),
             role: "info"
@@ -3685,7 +3975,7 @@ async function screenEvent(event = {}) {
   if (name === "loadCalendar") {
     try {
       const cal = await fetchCalendarDays(0);
-      writeCalendarCache(cal.days);
+      writeCalendarCache(cal.days, { week: cal.week, hasMore: cal.hasMore });
       return {
         state: compactScreenState(state, {
           nav: "calendar",
@@ -3704,8 +3994,10 @@ async function screenEvent(event = {}) {
   }
   if (name === "loadMoreCalendar") {
     const existing = readCalendarCache(state);
-    const currentWeek = Number(state.calendarWeek) || 0;
-    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK || existing.length >= MAX_CALENDAR_DAYS) {
+    const meta = readCalendarMeta(state);
+    const currentWeek = meta.week;
+    const effectiveHasMore = meta.hasMore;
+    if (effectiveHasMore === false || currentWeek >= MAX_CALENDAR_WEEK || existing.length >= MAX_CALENDAR_DAYS) {
       return {
         state: compactScreenState(state, { calendarHasMore: false }),
         toast: {
@@ -3724,8 +4016,12 @@ async function screenEvent(event = {}) {
         if (key) seenDates.add(key);
         return Array.isArray(d?.items) && d.items.length > 0;
       });
-      const merged = writeCalendarCache([...existing, ...addedDays]);
-      const calendarHasMore = addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK && merged.length < MAX_CALENDAR_DAYS;
+      const preliminaryHasMore = addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK && existing.length + addedDays.length < MAX_CALENDAR_DAYS;
+      const merged = writeCalendarCache([...existing, ...addedDays], {
+        week: cal.week,
+        hasMore: preliminaryHasMore
+      });
+      const calendarHasMore = preliminaryHasMore && merged.length < MAX_CALENDAR_DAYS;
       return {
         state: compactScreenState(state, {
           calendarWeek: cal.week,

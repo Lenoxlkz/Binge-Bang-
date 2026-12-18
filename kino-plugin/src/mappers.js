@@ -266,12 +266,13 @@ export function isPlayResponseBlocked(res, html) {
 export function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
   const patterns = [
+    /<meta\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bcontent=["']([^"']{8,1024})["'])[^>]*>/i,
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
-    /["']x-bb-ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~-]{16,512})["']/i,
-    /data-ticket=["']([A-Za-z0-9._~-]{16,512})["']/i,
+    /["'](?:x-bb-ticket|bb-ticket|bbTicket|playerTicket)["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /\b(?:bbTicket|playerTicket|ticket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-(?:bb-)?ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
   ];
   for (const re of patterns) {
     const m = re.exec(html);

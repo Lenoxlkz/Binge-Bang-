@@ -42,6 +42,7 @@ node sdk/run.mjs --lang en . screen
 
 | Versión | Fecha | Estado | Notas clave |
 | :--- | :--- | :--- | :--- |
+| `1.0.5` | 2026-12-17 | Corrección | Validación real `#EXTM3U`/`<MPD>` de flujos en `resolve()` (evita HTML/segmentos `.ts` en ExoPlayer) + consulta a `/api/player/sources` sin `bb-ticket` inline; filtro de géneros en Catálogo y Explorar con `genres=` y mapeo Cine/Serie; persistencia real de `page`/`hasMore` para «Cargar más» |
 | `1.0.4` | 2026-12-16 | Corrección | Listas de pantalla movidas a `kino.storage` JSON (`state` < 1 KB, sin bloqueo de pestañas tras «Cargar más»), corrección de `"[object Object]"` + `.remove()` en almacenamiento, soporte HLS `.txt` (`workers.dev`), petición base `/api/player/sources` y eliminación de cuelgue de 20 s en `resolve()` |
 | `1.0.3` | 2026-12-16 | Corrección | Firma real de `kino.browser.capture(url, options)` y lectura de `cap.media[0]` para evitar `invalid_request: the address must be http or https` en `resolve()` |
 | `1.0.2` | 2026-12-16 | Corrección | Aislamiento de jar de cookies (`cookies: false`) + `Sec-CH-UA` + captura de iframe en `resolve()` y fallback HTML de ventana visual; tolerancia «No hay más que mostrar» con botón deshabilitado (`enabled: false`) en Calendario y Catálogo |

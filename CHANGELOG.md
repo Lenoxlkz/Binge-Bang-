@@ -2,6 +2,13 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.5] - 2026-12-17
+
+### Fixed
+- **Strict Stream Validation (`resolve()`) & Ticketless Sources Lookup**: Validated every HLS/DASH/`.txt`/embed stream candidate via real `#EXTM3U`/`<MPD>` verification before handing it to ExoPlayer (preventing `parsing_manifest_malformed` `container=hls` on HTML decoys or `.ts` segments), and continued querying `/api/player/sources` on clean HTTP `200` play pages even when no inline `bb-ticket` meta tag is found.
+- **Catalog Genre Filter (`genres=` + Movie/TV TMDB Mapping)**: Fixed `/api/discover/movie` and `/api/discover/tv` requests in both Screen Catalog and Browse to send **`genres=`** (plural) instead of `genre=`, normalized Movie vs TV TMDB genre IDs (Action `28`→`10759`, Sci-Fi `878`→`10765`, etc.), normalized `"all"` provider, and rendered all 21 genres in the selector sheet.
+- **Catalog "Cargar más" Persistence**: Saved `page` and `hasMore` alongside cached catalog items (and calendar `week` metadata) so switching tabs or reopening the screen never falsely locks **Cargar más** as `"No hay más que mostrar"`.
+
 ## [1.0.4] - 2026-12-16
 
 ### Fixed

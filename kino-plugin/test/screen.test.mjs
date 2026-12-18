@@ -497,3 +497,137 @@ test("verifyPendingPlay rejects early Done tap when visualBrowser HTML is still 
   });
 });
 
+test("pickGenre sends genres= (plural), omits provider=all, updates chip label, and clears genreFilter", async () => {
+  const storageMap = new Map();
+  const seenUrls = [];
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: createRealStorage(storageMap),
+    error: (code, msg) => Object.assign(new Error(msg), { code }),
+    fetch: async (url) => {
+      seenUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        text: () => "",
+        json: () => ({
+          page: 1,
+          total_pages: 4,
+          results: [
+            {
+              id: 77,
+              title: "Action Hit",
+              poster_path: "/hit.jpg",
+              release_date: "2025-05-01",
+              play_url: "/movie/play/action-hit",
+            },
+          ],
+        }),
+      };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const ans = await screenEvent({
+      name: "pickGenre",
+      arg: "28",
+      state: {
+        ...createSampleState(),
+        nav: "catalog",
+        catKind: "movie",
+        catProvider: "all",
+        genreFilter: "acc",
+      },
+      lang: "es-CO",
+    });
+    assert.ok(seenUrls[0].includes("/api/discover/movie?"));
+    assert.ok(seenUrls[0].includes("genres=28"));
+    assert.ok(!seenUrls[0].includes("genre="));
+    assert.ok(!seenUrls[0].includes("provider=all"));
+    assert.equal(ans.state.catGenre, "28");
+    assert.equal(ans.state.catProvider, "");
+    assert.equal(ans.state.genreFilter, "");
+    assert.equal(ans.state.catalogHasMore, true);
+
+    const tree = await screen({ ...fakeScreenContext({ device: "phone", lang: "es" }), state: ans.state });
+    const treeJson = JSON.stringify(tree);
+    assert.ok(treeJson.includes("Género: Acción"));
+    assert.ok(treeJson.includes("Action Hit"));
+  });
+});
+
+test("catalog cache-hit across nav and screen reopen preserves catalogHasMore=true and keeps Cargar más enabled", async () => {
+  const storageMap = new Map();
+  const mkTwelve = (offset) =>
+    Array.from({ length: 12 }, (_, idx) => ({
+      id: offset + idx + 1,
+      title: `Catalog Film ${offset + idx + 1}`,
+      poster_path: `/cf_${offset + idx + 1}.jpg`,
+      release_date: "2026-02-01",
+      play_url: `/movie/play/cf-${offset + idx + 1}`,
+    }));
+
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: () => "" },
+    storage: createRealStorage(storageMap),
+    error: (code, msg) => Object.assign(new Error(msg), { code }),
+    fetch: async (url) => {
+      if (url.includes("/api/tv/calendar")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "",
+          json: () => ({ ok: true, week: 0, has_more: false, days: [] }),
+        };
+      }
+      const m = /page=(\d+)/.exec(url);
+      const pageNum = m ? Number(m[1]) : 1;
+      return {
+        ok: true,
+        status: 200,
+        headers: {},
+        text: () => "",
+        json: () => ({
+          page: pageNum,
+          total_pages: 5,
+          results: mkTwelve((pageNum - 1) * 50),
+        }),
+      };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const loaded = await screenEvent({
+      name: "loadCatalog",
+      state: { ...createSampleState(), nav: "catalog" },
+      lang: "es-CO",
+    });
+    assert.equal(loaded.state.catalogHasMore, true);
+
+    const toCal = await screenEvent({ name: "nav", value: "calendar", state: loaded.state, lang: "es-CO" });
+    const backCat = await screenEvent({
+      name: "nav",
+      value: "catalog",
+      state: { ...toCal.state, catalogHasMore: false },
+      lang: "es-CO",
+    });
+    assert.equal(backCat.state.catalogHasMore, true);
+
+    // Even a fresh screen() call with empty cached state restores hasMore from storage
+    const reopenedTree = await screen({
+      ...fakeScreenContext({ device: "phone", lang: "es" }),
+      state: { nav: "catalog", catKind: "movie", catSort: "popularity.desc", catGenre: "", catProvider: "" },
+    });
+    const loadMoreBtn = reopenedTree.body.children.find((n) => n.key === "catalog_load_more");
+    assert.ok(loadMoreBtn, "catalog_load_more should be rendered");
+    assert.notEqual(loadMoreBtn.enabled, false);
+    const doneBtn = reopenedTree.body.children.find((n) => n.key === "catalog_load_more_done");
+    assert.equal(doneBtn, undefined);
+  });
+});
+
+

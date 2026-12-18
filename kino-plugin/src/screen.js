@@ -122,22 +122,59 @@ function writeHomeCache(bundle) {
   storageSetJson(STORAGE_HOME_CACHE_KEY, bundle, { ttlMs: SCREEN_CACHE_TTL_MS });
 }
 
+function normalizeProvider(val) {
+  const s = String(val || "").trim();
+  return !s || s === "all" ? "" : s;
+}
+
+function normalizeDiscoverGenreForKind(genreId, apiKind) {
+  const g = String(genreId || "").trim();
+  if (!g) return "";
+  if (apiKind === "tv") {
+    if (g === "28" || g === "12") return "10759";
+    if (g === "878" || g === "14") return "10765";
+    if (g === "10752") return "10768";
+  } else {
+    if (g === "10759") return "28";
+    if (g === "10765") return "878";
+  }
+  return g;
+}
+
 function readCatalogCache(state) {
   if (Array.isArray(state?.catalogItems)) {
     return {
       kind: state.catKind || "movie",
-      provider: state.catProvider || "",
+      provider: normalizeProvider(state.catProvider),
       sort: state.catSort || "popularity.desc",
-      genre: state.catGenre || "",
+      genre: String(state.catGenre || ""),
+      page: Number(state.catalogPage) || 1,
+      hasMore:
+        typeof state.catalogHasMore === "boolean"
+          ? state.catalogHasMore
+          : state.catalogItems.length > 0 && state.catalogItems.length < CATALOG_MAX_ITEMS,
       items: state.catalogItems,
     };
   }
   const cached = storageGetJson(STORAGE_CATALOG_CACHE_KEY);
-  if (cached && Array.isArray(cached.items)) return cached;
+  if (cached && Array.isArray(cached.items)) {
+    return {
+      kind: cached.kind || "movie",
+      provider: normalizeProvider(cached.provider),
+      sort: cached.sort || "popularity.desc",
+      genre: String(cached.genre || ""),
+      page: Number(cached.page) || 1,
+      hasMore:
+        typeof cached.hasMore === "boolean"
+          ? cached.hasMore
+          : cached.items.length > 0 && cached.items.length < CATALOG_MAX_ITEMS,
+      items: cached.items,
+    };
+  }
   return null;
 }
 
-function writeCatalogCache({ kind, provider, sort, genre, items }) {
+function writeCatalogCache({ kind, provider, sort, genre, page = 1, hasMore = false, items }) {
   const cleanItems = (Array.isArray(items) ? items : [])
     .slice(0, CATALOG_MAX_ITEMS)
     .map((it) => trimItemForState(it, { keepBackdrop: false }))
@@ -146,9 +183,11 @@ function writeCatalogCache({ kind, provider, sort, genre, items }) {
     STORAGE_CATALOG_CACHE_KEY,
     {
       kind: kind || "movie",
-      provider: provider || "",
+      provider: normalizeProvider(provider),
       sort: sort || "popularity.desc",
-      genre: genre || "",
+      genre: String(genre || ""),
+      page: Math.max(1, Number(page) || 1),
+      hasMore: Boolean(hasMore) && cleanItems.length < CATALOG_MAX_ITEMS,
       items: cleanItems,
     },
     { ttlMs: SCREEN_DATA_TTL_MS }
@@ -159,10 +198,29 @@ function writeCatalogCache({ kind, provider, sort, genre, items }) {
 function readCalendarCache(state) {
   if (Array.isArray(state?.calendarDays)) return state.calendarDays;
   const cached = storageGetJson(STORAGE_CALENDAR_CACHE_KEY);
-  return Array.isArray(cached) ? cached : [];
+  if (Array.isArray(cached)) return cached;
+  if (cached && Array.isArray(cached.days)) return cached.days;
+  return [];
 }
 
-function writeCalendarCache(days) {
+function readCalendarMeta(state) {
+  const cached = storageGetJson(STORAGE_CALENDAR_CACHE_KEY);
+  const week = Number(
+    state?.calendarWeek ?? (cached && !Array.isArray(cached) ? cached.week : undefined) ?? 0
+  );
+  const cachedHasMore =
+    typeof state?.calendarHasMore === "boolean"
+      ? state.calendarHasMore
+      : cached && !Array.isArray(cached) && typeof cached.hasMore === "boolean"
+        ? cached.hasMore
+        : undefined;
+  return {
+    week: Number.isFinite(week) ? week : 0,
+    hasMore: cachedHasMore,
+  };
+}
+
+function writeCalendarCache(days, meta = {}) {
   const cleanDays = (Array.isArray(days) ? days : [])
     .slice(0, MAX_CALENDAR_DAYS)
     .map((d) => ({
@@ -174,7 +232,15 @@ function writeCalendarCache(days) {
         .filter(Boolean),
     }))
     .filter((d) => d.items.length > 0);
-  storageSetJson(STORAGE_CALENDAR_CACHE_KEY, cleanDays, { ttlMs: SCREEN_DATA_TTL_MS });
+  const payload =
+    meta && (meta.week !== undefined || meta.hasMore !== undefined)
+      ? {
+          days: cleanDays,
+          week: Number(meta.week) || 0,
+          hasMore: typeof meta.hasMore === "boolean" ? meta.hasMore : true,
+        }
+      : cleanDays;
+  storageSetJson(STORAGE_CALENDAR_CACHE_KEY, payload, { ttlMs: SCREEN_DATA_TTL_MS });
   return cleanDays;
 }
 
@@ -309,11 +375,13 @@ async function fetchExploreBundle() {
 
 async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
   const k = kind === "series" || kind === "tv" ? "tv" : "movie";
-  const cleanProvider = provider && provider !== "all" ? provider : "";
+  const currentPage = Math.max(1, Number(page) || 1);
+  const cleanProvider = normalizeProvider(provider);
+  const apiGenre = normalizeDiscoverGenreForKind(genre, k);
   const qs = [
-    `page=${Math.max(1, Number(page) || 1)}`,
+    `page=${currentPage}`,
     `sort=${encodeURIComponent(sort || "popularity.desc")}`,
-    genre ? `genre=${encodeURIComponent(genre)}` : "",
+    apiGenre ? `genres=${encodeURIComponent(apiGenre)}` : "",
     cleanProvider ? `provider=${encodeURIComponent(cleanProvider)}` : "",
   ]
     .filter(Boolean)
@@ -323,11 +391,27 @@ async function fetchCatalogResults({ kind, sort, genre, provider, page = 1 }) {
     referer: `${BASE_URL}/explore`,
     timeoutMs: 10000,
   });
-  const totalPages = Number(data?.total_pages || data?.totalPages || 0);
-  const items = mapStateItems(data?.results, k, CATALOG_PAGE_LIMIT, { keepBackdrop: false });
+  const rawResults = Array.isArray(data?.results) ? data.results : Array.isArray(data?.items) ? data.items : [];
+  const totalPages = Number(
+    data?.total_pages ?? data?.totalPages ?? data?.pages ?? data?.pagination?.total_pages ?? data?.pagination?.totalPages ?? 0
+  );
+  const explicitMore =
+    typeof data?.has_more === "boolean"
+      ? data.has_more
+      : typeof data?.hasMore === "boolean"
+        ? data.hasMore
+        : null;
+  const items = mapStateItems(rawResults, k, CATALOG_PAGE_LIMIT, { keepBackdrop: false });
+  const hasMore =
+    totalPages > 0
+      ? currentPage < totalPages
+      : explicitMore !== null
+        ? explicitMore
+        : rawResults.length >= 10 || items.length >= 10;
   return {
     items,
-    hasMore: totalPages > 0 ? Number(page || 1) < totalPages : items.length >= 18,
+    page: currentPage,
+    hasMore,
   };
 }
 
@@ -713,7 +797,7 @@ function buildExploreBody({ data, loading, device, lang }) {
 function buildCatalogBody({ data, loading, device, lang }) {
   const isTv = device === "tv";
   const kind = data.catKind || "movie";
-  const provider = data.catProvider || "all";
+  const provider = normalizeProvider(data.catProvider) || "all";
   const sort = data.catSort || "popularity.desc";
   const genre = data.catGenre || "";
   const genreLabel = genre
@@ -1032,7 +1116,7 @@ function buildGenreBottomSheet({ filterText, lang }) {
         arg: "",
       },
     },
-    ...filtered.slice(0, 22).map((g) => ({
+    ...filtered.slice(0, 30).map((g) => ({
       type: "ListTile",
       title: pickText(g.es, g.en, lang),
       leading: { type: "Icon", name: "movie" },
@@ -1294,11 +1378,27 @@ export async function screen(ctx = {}) {
   const searchResults = readSearchCache(state);
   const catalogCache = readCatalogCache(state);
   const catalogItems = catalogCache?.items || [];
+  const catalogPage = Number(state.catalogPage || catalogCache?.page) || 1;
+  const catalogHasMore =
+    typeof state.catalogHasMore === "boolean"
+      ? state.catalogHasMore
+      : typeof catalogCache?.hasMore === "boolean"
+        ? catalogCache.hasMore
+        : catalogItems.length > 0 && catalogItems.length < CATALOG_MAX_ITEMS;
   const calendarDays = readCalendarCache(state);
+  const calendarMeta = readCalendarMeta(state);
 
   const renderData = {
     ...state,
     nav,
+    catKind: state.catKind || catalogCache?.kind || "movie",
+    catProvider: normalizeProvider(state.catProvider ?? catalogCache?.provider),
+    catSort: state.catSort || catalogCache?.sort || "popularity.desc",
+    catGenre: String(state.catGenre ?? catalogCache?.genre ?? ""),
+    catalogPage,
+    catalogHasMore,
+    calendarWeek: calendarMeta.week,
+    ...(calendarMeta.hasMore !== undefined ? { calendarHasMore: calendarMeta.hasMore } : {}),
     trendingMovies: homeBundle?.trendingMovies || [],
     trendingTv: homeBundle?.trendingTv || [],
     movies4k: homeBundle?.movies4k || [],
@@ -1624,15 +1724,15 @@ export async function screenEvent(event = {}) {
       const cachedCatalog = readCatalogCache(state);
       const cachedItems = cachedCatalog?.items || [];
       const currentKind = state.catKind || "movie";
-      const currentProvider = state.catProvider || "";
+      const currentProvider = normalizeProvider(state.catProvider);
       const currentSort = state.catSort || "popularity.desc";
-      const currentGenre = state.catGenre || "";
+      const currentGenre = String(state.catGenre || "");
       const filterMatch =
         cachedCatalog &&
         cachedCatalog.kind === currentKind &&
-        cachedCatalog.provider === currentProvider &&
+        normalizeProvider(cachedCatalog.provider) === currentProvider &&
         cachedCatalog.sort === currentSort &&
-        cachedCatalog.genre === currentGenre;
+        String(cachedCatalog.genre || "") === currentGenre;
 
       if (cachedItems.length === 0 || !filterMatch) {
         try {
@@ -1643,11 +1743,14 @@ export async function screenEvent(event = {}) {
             provider: currentProvider,
             page: 1,
           });
+          const hasMore = res.hasMore && res.items.length < CATALOG_MAX_ITEMS;
           const saved = writeCatalogCache({
             kind: currentKind,
             provider: currentProvider,
             sort: currentSort,
             genre: currentGenre,
+            page: 1,
+            hasMore,
             items: res.items,
           });
           patch.catalogPage = 1;
@@ -1658,11 +1761,19 @@ export async function screenEvent(event = {}) {
             provider: currentProvider,
             sort: currentSort,
             genre: currentGenre,
+            page: 1,
+            hasMore: false,
             items: [],
           });
           patch.catalogPage = 1;
           patch.catalogHasMore = false;
         }
+      } else {
+        patch.catalogPage = Number(cachedCatalog.page) || 1;
+        patch.catalogHasMore =
+          typeof cachedCatalog.hasMore === "boolean"
+            ? cachedCatalog.hasMore && cachedItems.length < CATALOG_MAX_ITEMS
+            : cachedItems.length < CATALOG_MAX_ITEMS;
       }
     }
 
@@ -1671,14 +1782,18 @@ export async function screenEvent(event = {}) {
       if (cachedCalendar.length === 0) {
         try {
           const cal = await fetchCalendarDays(0);
-          writeCalendarCache(cal.days);
+          writeCalendarCache(cal.days, { week: cal.week, hasMore: cal.hasMore });
           patch.calendarWeek = cal.week;
           patch.calendarHasMore = cal.hasMore;
         } catch {
-          writeCalendarCache([]);
+          writeCalendarCache([], { week: 0, hasMore: false });
           patch.calendarWeek = 0;
           patch.calendarHasMore = false;
         }
+      } else {
+        const meta = readCalendarMeta(state);
+        patch.calendarWeek = meta.week;
+        if (meta.hasMore !== undefined) patch.calendarHasMore = meta.hasMore;
       }
     }
 
@@ -1727,9 +1842,9 @@ export async function screenEvent(event = {}) {
   if (name === "catChange" || name === "loadCatalog" || name === "pickGenre") {
     const inputs = state.inputs || {};
     const catKind = inputs.cat_kind || state.catKind || "movie";
-    const catProvider = inputs.cat_provider ?? state.catProvider ?? "";
+    const catProvider = normalizeProvider(inputs.cat_provider ?? state.catProvider);
     const catSort = inputs.cat_sort || state.catSort || "popularity.desc";
-    const catGenre = name === "pickGenre" ? String(arg || "") : (state.catGenre || "");
+    const catGenre = name === "pickGenre" ? String(arg || "") : String(state.catGenre || "");
 
     try {
       const res = await fetchCatalogResults({
@@ -1739,11 +1854,14 @@ export async function screenEvent(event = {}) {
         provider: catProvider,
         page: 1,
       });
+      const nextHasMore = res.hasMore && res.items.length < CATALOG_MAX_ITEMS;
       const saved = writeCatalogCache({
         kind: catKind,
         provider: catProvider,
         sort: catSort,
         genre: catGenre,
+        page: 1,
+        hasMore: nextHasMore,
         items: res.items,
       });
       return {
@@ -1753,6 +1871,7 @@ export async function screenEvent(event = {}) {
           catProvider,
           catSort,
           catGenre,
+          ...(name === "pickGenre" ? { genreFilter: "" } : {}),
           catalogPage: 1,
           catalogHasMore: res.hasMore && saved.length < CATALOG_MAX_ITEMS,
         }),
@@ -1765,6 +1884,7 @@ export async function screenEvent(event = {}) {
           catProvider,
           catSort,
           catGenre,
+          ...(name === "pickGenre" ? { genreFilter: "" } : {}),
         }),
         toast: {
           text: pickText("No se pudo actualizar el catálogo.", "Could not refresh catalog.", lang),
@@ -1775,8 +1895,11 @@ export async function screenEvent(event = {}) {
   }
 
   if (name === "loadMoreCatalog") {
-    const existing = readCatalogCache(state)?.items || [];
-    if (state.catalogHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
+    const catalogCache = readCatalogCache(state);
+    const existing = catalogCache?.items || [];
+    const effectiveHasMore =
+      typeof state.catalogHasMore === "boolean" ? state.catalogHasMore : catalogCache?.hasMore;
+    if (effectiveHasMore === false || existing.length >= CATALOG_MAX_ITEMS) {
       return {
         state: compactScreenState(state, { catalogHasMore: false }),
         toast: {
@@ -1785,31 +1908,38 @@ export async function screenEvent(event = {}) {
         },
       };
     }
-    const nextPage = (Number(state.catalogPage) || 1) + 1;
+    const catKind = state.catKind || catalogCache?.kind || "movie";
+    const catProvider = normalizeProvider(state.catProvider ?? catalogCache?.provider);
+    const catSort = state.catSort || catalogCache?.sort || "popularity.desc";
+    const catGenre = String(state.catGenre ?? catalogCache?.genre ?? "");
+    const nextPage = (Number(state.catalogPage || catalogCache?.page) || 1) + 1;
     try {
       const res = await fetchCatalogResults({
-        kind: state.catKind || "movie",
-        sort: state.catSort || "popularity.desc",
-        genre: state.catGenre || "",
-        provider: state.catProvider || "",
+        kind: catKind,
+        sort: catSort,
+        genre: catGenre,
+        provider: catProvider,
         page: nextPage,
       });
       const seenIds = new Set(existing.map((it) => it.id));
       const added = res.items.filter((it) => it && !seenIds.has(it.id));
+      const catalogHasMore = added.length > 0 && res.hasMore && existing.length + added.length < CATALOG_MAX_ITEMS;
       const merged = writeCatalogCache({
-        kind: state.catKind || "movie",
-        provider: state.catProvider || "",
-        sort: state.catSort || "popularity.desc",
-        genre: state.catGenre || "",
+        kind: catKind,
+        provider: catProvider,
+        sort: catSort,
+        genre: catGenre,
+        page: nextPage,
+        hasMore: catalogHasMore,
         items: [...existing, ...added],
       });
-      const catalogHasMore = added.length > 0 && res.hasMore && merged.length < CATALOG_MAX_ITEMS;
+      const finalHasMore = catalogHasMore && merged.length < CATALOG_MAX_ITEMS;
       return {
         state: compactScreenState(state, {
           catalogPage: nextPage,
-          catalogHasMore,
+          catalogHasMore: finalHasMore,
         }),
-        ...(!catalogHasMore
+        ...(!finalHasMore
           ? {
               toast: {
                 text: pickText("No hay más que mostrar.", "No more to show.", lang),
@@ -1839,7 +1969,7 @@ export async function screenEvent(event = {}) {
   if (name === "loadCalendar") {
     try {
       const cal = await fetchCalendarDays(0);
-      writeCalendarCache(cal.days);
+      writeCalendarCache(cal.days, { week: cal.week, hasMore: cal.hasMore });
       return {
         state: compactScreenState(state, {
           nav: "calendar",
@@ -1859,8 +1989,10 @@ export async function screenEvent(event = {}) {
 
   if (name === "loadMoreCalendar") {
     const existing = readCalendarCache(state);
-    const currentWeek = Number(state.calendarWeek) || 0;
-    if (state.calendarHasMore === false || currentWeek >= MAX_CALENDAR_WEEK || existing.length >= MAX_CALENDAR_DAYS) {
+    const meta = readCalendarMeta(state);
+    const currentWeek = meta.week;
+    const effectiveHasMore = meta.hasMore;
+    if (effectiveHasMore === false || currentWeek >= MAX_CALENDAR_WEEK || existing.length >= MAX_CALENDAR_DAYS) {
       return {
         state: compactScreenState(state, { calendarHasMore: false }),
         toast: {
@@ -1879,9 +2011,13 @@ export async function screenEvent(event = {}) {
         if (key) seenDates.add(key);
         return Array.isArray(d?.items) && d.items.length > 0;
       });
-      const merged = writeCalendarCache([...existing, ...addedDays]);
-      const calendarHasMore =
-        addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK && merged.length < MAX_CALENDAR_DAYS;
+      const preliminaryHasMore =
+        addedDays.length > 0 && cal.hasMore && cal.week < MAX_CALENDAR_WEEK && existing.length + addedDays.length < MAX_CALENDAR_DAYS;
+      const merged = writeCalendarCache([...existing, ...addedDays], {
+        week: cal.week,
+        hasMore: preliminaryHasMore,
+      });
+      const calendarHasMore = preliminaryHasMore && merged.length < MAX_CALENDAR_DAYS;
       return {
         state: compactScreenState(state, {
           calendarWeek: cal.week,

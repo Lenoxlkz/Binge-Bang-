@@ -80,7 +80,7 @@ export function condenseVerifiedHtml(html) {
   }
   const scriptMatches = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
   for (const s of scriptMatches) {
-    if (/ticket|bb-ticket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
+    if (/ticket|bb-ticket|x-bb-ticket|bbTicket|playerTicket|sources|resolve|iframe|m3u8|stream|data-download-config/i.test(s)) {
       parts.push(s.slice(0, 6000));
     }
   }
