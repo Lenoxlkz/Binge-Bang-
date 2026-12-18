@@ -12,6 +12,7 @@ var STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 var STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
 var STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
 var STORAGE_VERIFIED_PAGE_KEY = "bb_verified_play_page_v1";
+var STORAGE_PLAY_TICKET_KEY = "bb_play_ticket_v1";
 var STORAGE_HOME_CACHE_KEY = "bb_screen_home_cache_v3";
 var STORAGE_CATALOG_CACHE_KEY = "bb_screen_catalog_v2";
 var STORAGE_CALENDAR_CACHE_KEY = "bb_screen_calendar_v2";
@@ -307,18 +308,51 @@ function isPlayResponseBlocked(res, html) {
 }
 function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
-  const patterns = [
+  const specificPatterns = [
     /<meta\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bcontent=["']([^"']{8,1024})["'])[^>]*>/i,
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
     /["'](?:x-bb-ticket|bb-ticket|bbTicket|playerTicket)["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /\b(?:bbTicket|playerTicket|ticket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /data-(?:bb-)?ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i
+    /\b(?:bbTicket|playerTicket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-bb-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i
   ];
-  for (const re of patterns) {
+  for (const re of specificPatterns) {
     const m = re.exec(html);
     if (m && m[1]) return m[1];
+  }
+  const withoutDownloadCfg = html.replace(/<script\b[^>]*data-download-config[^>]*>[\s\S]*?<\/script>/gi, "");
+  const genericPatterns = [
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i
+  ];
+  for (const re of genericPatterns) {
+    const m = re.exec(withoutDownloadCfg);
+    if (m && m[1]) return m[1];
+  }
+  return "";
+}
+function extractTicketFromHeaders(headers) {
+  if (!headers || typeof headers !== "object") return "";
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k || "").trim().toLowerCase() === "x-bb-ticket" && typeof v === "string") {
+      const val = v.trim();
+      if (val.length >= 16 && val.length <= 1024) return val;
+    }
+  }
+  return "";
+}
+function extractTicketFromCapturedRequests(requests) {
+  if (!Array.isArray(requests)) return "";
+  for (const req of requests) {
+    if (!req || typeof req.url !== "string" || !req.url.includes("/api/player/")) continue;
+    const t = extractTicketFromHeaders(req.headers);
+    if (t) return t;
+  }
+  for (const req of requests) {
+    if (!req) continue;
+    const t = extractTicketFromHeaders(req.headers);
+    if (t) return t;
   }
   return "";
 }
@@ -401,6 +435,7 @@ function extractIframeUrlFromText(text) {
 // src/client.js
 var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 var VERIFIED_PAGE_TTL_MS = 5 * 60 * 1e3;
+var PLAY_TICKET_TTL_MS = 10 * 60 * 1e3;
 function logInfo(tag, detail) {
   try {
     if (typeof kino !== "undefined" && typeof kino.log === "function") {
@@ -636,14 +671,76 @@ function saveVisualBrowserSession(vbRes, opts = {}) {
     hasClearance
   };
 }
+function mergeCapturedSession(cap) {
+  if (!cap || typeof cap !== "object") return false;
+  const cookiesObj = cap.cookies && typeof cap.cookies === "object" ? cap.cookies : {};
+  const cleanCookies = {};
+  for (const [k, v] of Object.entries(cookiesObj)) {
+    const name = String(k || "").trim();
+    const val = typeof v === "string" ? v.trim() : "";
+    if (name && val) cleanCookies[name] = val;
+  }
+  const hasCookies = Object.keys(cleanCookies).length > 0;
+  if (hasCookies) {
+    let existingStorage = "";
+    try {
+      existingStorage = String(kino.storage.get(STORAGE_SESSION_COOKIE_KEY) || "").trim();
+    } catch {
+      existingStorage = "";
+    }
+    const merged = mergeCookieHeaders(existingStorage, cleanCookies);
+    if (merged) {
+      try {
+        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
+      } catch {
+      }
+    }
+  }
+  const capUa = typeof cap.userAgent === "string" ? cap.userAgent.trim() : "";
+  if (capUa.length > 10 && (cleanCookies.cf_clearance || !getStoredSessionUserAgent())) {
+    try {
+      kino.storage.set(STORAGE_SESSION_UA_KEY, capUa, { ttlMs: SESSION_TTL_MS });
+    } catch {
+    }
+  }
+  if (hasCookies) {
+    clearInternalCookieJar();
+  }
+  return hasCookies;
+}
+function normUrlPath(u) {
+  return String(u || "").replace(/^https?:\/\/[^/]+/i, "").split("?")[0].replace(/\/+$/, "");
+}
+function saveVerifiedPlayTicket(targetUrl, ticket) {
+  const cleanTicket = typeof ticket === "string" ? ticket.trim() : "";
+  if (!cleanTicket || cleanTicket.length < 16) return false;
+  return storageSetJson(
+    STORAGE_PLAY_TICKET_KEY,
+    { url: String(targetUrl || ""), ticket: cleanTicket },
+    { ttlMs: PLAY_TICKET_TTL_MS }
+  );
+}
+function getVerifiedPlayTicket(targetUrl) {
+  try {
+    const cached = storageGetJson(STORAGE_PLAY_TICKET_KEY);
+    if (!cached || typeof cached.ticket !== "string" || !cached.ticket) return "";
+    if (!targetUrl || !cached.url) return cached.ticket;
+    const cachedPath = normUrlPath(cached.url);
+    const targetPath = normUrlPath(targetUrl);
+    if (cachedPath === targetPath || targetPath && cachedPath.endsWith(targetPath) || cachedPath && targetPath.endsWith(cachedPath)) {
+      return cached.ticket;
+    }
+  } catch {
+  }
+  return "";
+}
 function getVerifiedPlayHtml(targetUrl) {
   try {
     const cached = storageGetJson(STORAGE_VERIFIED_PAGE_KEY);
     if (!cached || typeof cached.html !== "string" || !cached.html) return "";
     if (!targetUrl || !cached.url) return cached.html;
-    const normPath = (u) => String(u).replace(/^https?:\/\/[^/]+/i, "").split("?")[0].replace(/\/+$/, "");
-    const cachedPath = normPath(cached.url);
-    const targetPath = normPath(targetUrl);
+    const cachedPath = normUrlPath(cached.url);
+    const targetPath = normUrlPath(targetUrl);
     if (cachedPath === targetPath || targetPath && cachedPath.endsWith(targetPath) || cachedPath && targetPath.endsWith(cachedPath)) {
       return cached.html;
     }
@@ -656,6 +753,7 @@ function clearStoredSession() {
   storageRemove(STORAGE_SESSION_UA_KEY);
   storageRemove(STORAGE_SEARCH_TOKEN_KEY);
   storageRemove(STORAGE_VERIFIED_PAGE_KEY);
+  storageRemove(STORAGE_PLAY_TICKET_KEY);
   storageRemove(STORAGE_HOME_CACHE_KEY);
   storageRemove(STORAGE_CATALOG_CACHE_KEY);
   storageRemove(STORAGE_CALENDAR_CACHE_KEY);
@@ -1338,7 +1436,7 @@ async function verifyStreamCandidate(candidate, fallbackReferer, streamUa, depth
         continue;
       }
       const contentType = String(res?.headers?.["content-type"] || "").toLowerCase();
-      const body = typeof res.text === "function" ? res.text() : "";
+      const body = typeof res.text === "function" ? String(res.text() || "") : "";
       if (/#EXTM3U|#EXT-X-/i.test(body)) {
         return {
           ok: true,
@@ -1409,7 +1507,9 @@ async function selectBestCapturedStream(cap, fallbackReferer, streamUa) {
   }
   return backupExplicit;
 }
-async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false, alsoMatch = null } = {}) {
+var STREAM_MATCH_RE = "\\.(m3u8|mpd|mp4|webm|mkv)(\\?|$)|/hls/|videoplayback";
+var TXT_ALSO_MATCH = ["workers\\.dev/.*\\.txt", "master\\.txt"];
+async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookieWait = false, alsoMatch = null, match = null, timeoutMs = 14e3, returnCookiesOnTimeout = false } = {}) {
   if (typeof kino.browser?.capture !== "function") return null;
   if (typeof targetUrl !== "string" || !/^https?:\/\//i.test(targetUrl)) return null;
   const headers = {
@@ -1422,13 +1522,22 @@ async function captureUrlWithHints(targetUrl, refererUrl, streamUa, { withCookie
   }
   const captureOpts = {
     headers,
-    match: "\\.(m3u8|mpd|mp4)(\\?|$)|master\\.txt|/hls/|workers\\.dev/.*\\.txt",
-    timeoutMs: 14e3
+    match: typeof match === "string" && match ? match : STREAM_MATCH_RE,
+    timeoutMs
   };
   if (kino.browser.captureAll === true) {
     captureOpts.captureAll = true;
-    if (Array.isArray(alsoMatch) && alsoMatch.length) {
-      captureOpts.alsoMatch = alsoMatch;
+    const mergedAlso = [];
+    for (const p of [...TXT_ALSO_MATCH, ...Array.isArray(alsoMatch) ? alsoMatch : []]) {
+      if (typeof p === "string" && p && !mergedAlso.includes(p)) {
+        mergedAlso.push(p);
+      }
+    }
+    if (mergedAlso.length) {
+      captureOpts.alsoMatch = mergedAlso.slice(0, 10);
+    }
+    if (returnCookiesOnTimeout) {
+      captureOpts.returnCookiesOnTimeout = true;
     }
     if (withCookieWait) {
       captureOpts.waitForCookie = "cf_clearance";
@@ -1482,6 +1591,40 @@ async function resolveBodyToStream(bodyText, refererUrl, streamUa) {
   }
   return null;
 }
+function summarizeHtmlMeta(html) {
+  if (typeof html !== "string" || !html) return { htmlLen: 0, title: "", metaNames: [] };
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const title = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim().slice(0, 60) : "";
+  const metaNames = [];
+  const re = /<meta\b[^>]*\bname=["']([^"']{1,40})["'][^>]*>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null && metaNames.length < 8) {
+    if (!metaNames.includes(m[1])) metaNames.push(m[1]);
+  }
+  return { htmlLen: html.length, title, metaNames };
+}
+function safeResJson(res) {
+  try {
+    return typeof res?.json === "function" ? res.json() : null;
+  } catch {
+    return null;
+  }
+}
+async function capturePlayPageSession(playUrl, streamUa) {
+  const match = kino.browser?.captureAll === true ? `${STREAM_MATCH_RE}|/api/player/resolve` : STREAM_MATCH_RE;
+  const cap = await captureUrlWithHints(playUrl, `${BASE_URL}/`, streamUa, {
+    match,
+    alsoMatch: ["/api/player/sources"],
+    timeoutMs: 11e3,
+    returnCookiesOnTimeout: true
+  });
+  mergeCapturedSession(cap);
+  const capTicket = extractTicketFromCapturedRequests(cap?.requests);
+  if (capTicket) {
+    saveVerifiedPlayTicket(playUrl, capTicket);
+  }
+  return { cap, capTicket };
+}
 async function resolveLazyServerRef(decoded) {
   const referer = decoded.mediaKind === "series" ? `${BASE_URL}/tv/play/${decoded.slug}/${decoded.season}/${decoded.episode}` : `${BASE_URL}/movie/play/${decoded.slug}`;
   const pageRes = await kino.fetch(referer, {
@@ -1506,12 +1649,12 @@ async function resolveLazyServerRef(decoded) {
     html = cachedHtml;
     usedCachedHtml = true;
   }
-  const ticket = extractTicketFromHtml(html);
+  let ticket = extractTicketFromHtml(html) || getVerifiedPlayTicket(referer);
   const envOk = await ensurePlayerEnv(referer);
-  const streamUa = getEffectiveUserAgent();
+  let streamUa = getEffectiveUserAgent();
   logInfo("lazy_server", { status: pageRes.status, usedCachedHtml, hasTicket: Boolean(ticket), envOk });
   const q = `src=${encodeURIComponent(decoded.src)}${decoded.f ? `&f=${encodeURIComponent(decoded.f)}` : ""}${decoded.fn ? `&fn=${encodeURIComponent(decoded.fn)}` : ""}`;
-  const res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
+  let res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
     cookies: false,
     headers: buildHeaders({
       Accept: "*/*",
@@ -1523,6 +1666,37 @@ async function resolveLazyServerRef(decoded) {
   });
   mergeSetCookiesFromResponse(res);
   logInfo("lazy_resolve_res", { status: res.status, ok: res.ok });
+  if (!res.ok && (res.status === 403 || res.status === 401 || !ticket) && typeof kino.browser?.capture === "function") {
+    try {
+      const { cap, capTicket } = await capturePlayPageSession(referer, streamUa);
+      streamUa = getEffectiveUserAgent();
+      if (capTicket) {
+        ticket = capTicket;
+        res = await kino.fetch(`${BASE_URL}/api/player/resolve?${q}`, {
+          cookies: false,
+          headers: buildHeaders({
+            Accept: "*/*",
+            Referer: referer,
+            "X-BB-Player": "1",
+            "X-BB-Ticket": ticket
+          }),
+          timeoutMs: 12e3
+        });
+        mergeSetCookiesFromResponse(res);
+        logInfo("lazy_resolve_retry", { status: res.status, ok: res.ok, hasTicket: true });
+      } else if (cap) {
+        const directCap = await selectBestCapturedStream(cap, cap?.finalUrl || referer, cap?.userAgent || streamUa);
+        if (directCap) {
+          return {
+            ...directCap,
+            label: decoded.label,
+            expiresInSeconds: 7200
+          };
+        }
+      }
+    } catch {
+    }
+  }
   if (!res.ok) throw kino.error("unavailable", `server resolve ${res.status}`);
   const picked = await resolveBodyToStream(res.text(), referer, streamUa);
   if (picked) {
@@ -1551,10 +1725,16 @@ async function resolveBingeApiRef(decoded) {
   const streamUa = getEffectiveUserAgent();
   let cap = null;
   try {
-    cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, { withCookieWait: false });
+    cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, {
+      withCookieWait: false,
+      returnCookiesOnTimeout: true
+    });
   } catch (err) {
     if (err?.code === "blocked" && kino.browser.captureAll === true) {
-      cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, { withCookieWait: true });
+      cap = await captureUrlWithHints(embedUrl, `${BINGEAPI_BASE}/`, streamUa, {
+        withCookieWait: true,
+        returnCookiesOnTimeout: true
+      });
     } else {
       throw err;
     }
@@ -1563,6 +1743,7 @@ async function resolveBingeApiRef(decoded) {
   if (!picked) {
     logInfo("bingeapi_empty", {
       tmdbId: decoded.tmdbId,
+      timedOut: Boolean(cap?.timedOut),
       mediaCount: Array.isArray(cap?.media) ? cap.media.length : 0,
       reqCount: Array.isArray(cap?.requests) ? cap.requests.length : 0
     });
@@ -1679,7 +1860,7 @@ async function resolve(ref) {
     html = cachedHtml;
     usedCachedHtml = true;
   }
-  let ticket = extractTicketFromHtml(html);
+  let ticket = extractTicketFromHtml(html) || getVerifiedPlayTicket(playUrl);
   if (!ticket && !playBlocked) {
     const cachedHtml = getVerifiedPlayHtml(playUrl);
     if (cachedHtml) {
@@ -1693,136 +1874,135 @@ async function resolve(ref) {
   }
   const { f, fn, subId } = pickSourceQueryParams(html);
   const envOk = await ensurePlayerEnv(playUrl);
-  const streamUa = getEffectiveUserAgent();
+  let streamUa = getEffectiveUserAgent();
   logInfo("resolve_page", {
     status: playRes.status,
     playBlocked,
     usedCachedHtml,
     hasTicket: Boolean(ticket),
-    envOk
+    envOk,
+    ...ticket ? {} : summarizeHtmlMeta(html)
   });
   const directHtmlUrl = extractPlayableUrlFromText(html);
   const directHtmlIframe = extractIframeUrlFromText(html);
   const alternatives = [];
+  const seenAltRefs = /* @__PURE__ */ new Set();
   let primaryStream = null;
-  if (!playBlocked || ticket) {
-    try {
-      const playerHeaders = buildHeaders({
-        Accept: "application/json, text/plain, */*",
-        Referer: playUrl,
-        "X-BB-Player": "1",
-        "X-Requested-With": "XMLHttpRequest",
-        ...ticket ? { "X-BB-Ticket": ticket } : {}
-      });
-      const qsParts = [
-        `slug=${encodeURIComponent(slug)}`,
-        `type=${isSeries ? "tv" : "movie"}`,
-        isSeries ? `season=${season}&episode=${episode}` : "",
-        f ? `f=${encodeURIComponent(f)}` : "",
-        fn ? `fn=${encodeURIComponent(fn)}` : ""
-      ].filter(Boolean).join("&");
-      let srcRes = await kino.fetch(`${BASE_URL}/api/player/sources`, {
+  let sourcesOk = false;
+  let sourcesStatus = 0;
+  async function runSourcesPipeline(currentTicket, logTag = "resolve") {
+    const playerHeaders = buildHeaders({
+      Accept: "*/*",
+      Referer: playUrl,
+      "X-BB-Player": "1",
+      ...currentTicket ? { "X-BB-Ticket": currentTicket } : {}
+    });
+    const qsParts = [
+      `slug=${encodeURIComponent(slug)}`,
+      `type=${isSeries ? "tv" : "movie"}`,
+      isSeries ? `season=${season}&episode=${episode}` : "",
+      f ? `f=${encodeURIComponent(f)}` : "",
+      fn ? `fn=${encodeURIComponent(fn)}` : ""
+    ].filter(Boolean).join("&");
+    let srcRes = await kino.fetch(`${BASE_URL}/api/player/sources`, {
+      cookies: false,
+      headers: playerHeaders,
+      timeoutMs: 12e3
+    });
+    mergeSetCookiesFromResponse(srcRes);
+    let parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(safeResJson(srcRes)), preferredServer) : [];
+    logInfo(`${logTag}_sources_bare`, { status: srcRes.status, count: parsed.length, withTicket: Boolean(currentTicket) });
+    if ((!srcRes.ok || parsed.length === 0) && qsParts) {
+      srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
         cookies: false,
         headers: playerHeaders,
         timeoutMs: 12e3
       });
       mergeSetCookiesFromResponse(srcRes);
-      let parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-      logInfo("resolve_sources_bare", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
-      if ((!srcRes.ok || parsed.length === 0) && qsParts) {
-        srcRes = await kino.fetch(`${BASE_URL}/api/player/sources?${qsParts}`, {
-          cookies: false,
-          headers: playerHeaders,
-          timeoutMs: 12e3
-        });
-        mergeSetCookiesFromResponse(srcRes);
-        parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(srcRes.json()), preferredServer) : [];
-        logInfo("resolve_sources_qs", { status: srcRes.status, count: parsed.length, withTicket: Boolean(ticket) });
-      }
-      for (let i = 0; i < parsed.length && i < 8; i++) {
-        const srv = parsed[i];
-        if (!primaryStream) {
-          if (srv.direct) {
-            const directCheck = await verifyStreamCandidate(
-              {
+      parsed = srcRes.ok ? sortServerSources(parseSourcesPayload(safeResJson(srcRes)), preferredServer) : [];
+      logInfo(`${logTag}_sources_qs`, { status: srcRes.status, count: parsed.length, withTicket: Boolean(currentTicket) });
+    }
+    sourcesOk = Boolean(srcRes?.ok);
+    sourcesStatus = Number(srcRes?.status) || 0;
+    for (let i = 0; i < parsed.length && i < 8; i++) {
+      const srv = parsed[i];
+      if (!primaryStream) {
+        if (srv.direct) {
+          const directCheck = await verifyStreamCandidate(
+            {
+              url: srv.direct,
+              mime: inferMime(srv.direct),
+              headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
+            },
+            `${BASE_URL}/`,
+            streamUa
+          );
+          if (directCheck.ok || !directCheck.explicitReject) {
+            primaryStream = {
+              ...directCheck.stream || {
                 url: srv.direct,
                 mime: inferMime(srv.direct),
                 headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
               },
-              `${BASE_URL}/`,
-              streamUa
-            );
-            if (directCheck.ok || !directCheck.explicitReject) {
-              primaryStream = {
-                ...directCheck.stream || {
-                  url: srv.direct,
-                  mime: inferMime(srv.direct),
-                  headers: { Referer: `${BASE_URL}/`, "User-Agent": streamUa }
-                },
-                label: srv.label
-              };
-              continue;
-            }
+              label: srv.label
+            };
+            continue;
           }
-          if (srv.src) {
-            const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
-            const rRes = await kino.fetch(`${BASE_URL}/api/player/resolve?${rQs}`, {
-              cookies: false,
-              headers: buildHeaders({
-                Accept: "*/*",
-                Referer: playUrl,
-                "X-BB-Player": "1",
-                ...ticket ? { "X-BB-Ticket": ticket } : {}
-              }),
-              timeoutMs: 1e4
-            });
-            mergeSetCookiesFromResponse(rRes);
-            logInfo("resolve_srv", { idx: i, status: rRes.status, ok: rRes.ok, label: srv.label });
-            if (rRes.ok) {
-              try {
-                const picked = await resolveBodyToStream(rRes.text(), playUrl, streamUa);
-                if (picked) {
-                  primaryStream = {
-                    ...picked,
-                    label: srv.label
-                  };
-                  continue;
-                }
-              } catch {
+        }
+        if (srv.src) {
+          const rQs = `src=${encodeURIComponent(srv.src)}${srv.f ? `&f=${encodeURIComponent(srv.f)}` : ""}${srv.fn ? `&fn=${encodeURIComponent(srv.fn)}` : ""}`;
+          const rRes = await kino.fetch(`${BASE_URL}/api/player/resolve?${rQs}`, {
+            cookies: false,
+            headers: buildHeaders({
+              Accept: "*/*",
+              Referer: playUrl,
+              "X-BB-Player": "1",
+              ...currentTicket ? { "X-BB-Ticket": currentTicket } : {}
+            }),
+            timeoutMs: 1e4
+          });
+          mergeSetCookiesFromResponse(rRes);
+          logInfo(`${logTag}_srv`, { idx: i, status: rRes.status, ok: rRes.ok, label: srv.label });
+          if (rRes.ok) {
+            try {
+              const picked = await resolveBodyToStream(rRes.text(), playUrl, streamUa);
+              if (picked) {
+                primaryStream = {
+                  ...picked,
+                  label: srv.label
+                };
+                continue;
               }
+            } catch {
             }
-            alternatives.push({
-              label: srv.label,
-              ref: encodeRef([
-                "srv",
-                mediaKind,
-                slug,
-                season,
-                episode,
-                srv.src,
-                srv.f,
-                srv.fn,
-                srv.label.slice(0, 40)
-              ]).slice(0, 500)
-            });
           }
-        } else {
+        }
+      }
+      if (srv.src) {
+        const altRef = encodeRef([
+          "srv",
+          mediaKind,
+          slug,
+          season,
+          episode,
+          srv.src,
+          srv.f,
+          srv.fn,
+          srv.label.slice(0, 40)
+        ]).slice(0, 500);
+        if (!seenAltRefs.has(altRef)) {
+          seenAltRefs.add(altRef);
           alternatives.push({
             label: srv.label,
-            ref: encodeRef([
-              "srv",
-              mediaKind,
-              slug,
-              season,
-              episode,
-              srv.src,
-              srv.f,
-              srv.fn,
-              srv.label.slice(0, 40)
-            ]).slice(0, 500)
+            ref: altRef
           });
         }
       }
+    }
+  }
+  if (!playBlocked || ticket) {
+    try {
+      await runSourcesPipeline(ticket, "resolve");
     } catch {
     }
   }
@@ -1855,6 +2035,34 @@ async function resolve(ref) {
         };
       }
     } catch {
+    }
+  }
+  if (!primaryStream && typeof kino.browser?.capture === "function" && (!sourcesOk || usedCachedHtml && !ticket)) {
+    try {
+      logInfo("resolve_play_capture", { kind: mediaKind, playBlocked, sourcesStatus, hasTicket: Boolean(ticket) });
+      const { cap, capTicket } = await capturePlayPageSession(playUrl, streamUa);
+      streamUa = getEffectiveUserAgent();
+      const capStream = await selectBestCapturedStream(cap, cap?.finalUrl || playUrl, cap?.userAgent || streamUa);
+      if (capStream) {
+        primaryStream = {
+          ...capStream,
+          label: PLUGIN_NAME
+        };
+      }
+      if (capTicket) {
+        ticket = capTicket;
+        await runSourcesPipeline(ticket, "resolve_cap");
+      }
+    } catch (err) {
+      logInfo("resolve_play_capture_err", { code: err?.code || "unknown" });
+      if (err?.code === "blocked" && !tmdbId) {
+        throw kino.error("auth_required", "turnstile_gate", {
+          userMessage: pickText(
+            "Se requiere verificación de acceso. Abre el título desde BingeBang para verificar este video.",
+            "Access verification required. Open this title inside BingeBang to verify this video."
+          )
+        });
+      }
     }
   }
   if (!primaryStream) {

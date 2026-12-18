@@ -13,6 +13,7 @@ export const STORAGE_SEARCH_TOKEN_KEY = "bb_search_token_v1";
 export const STORAGE_SESSION_COOKIE_KEY = "bb_session_cookie_v1";
 export const STORAGE_SESSION_UA_KEY = "bb_session_ua_v1";
 export const STORAGE_VERIFIED_PAGE_KEY = "bb_verified_play_page_v1";
+export const STORAGE_PLAY_TICKET_KEY = "bb_play_ticket_v1";
 export const STORAGE_HOME_CACHE_KEY = "bb_screen_home_cache_v3";
 export const STORAGE_CATALOG_CACHE_KEY = "bb_screen_catalog_v2";
 export const STORAGE_CALENDAR_CACHE_KEY = "bb_screen_calendar_v2";

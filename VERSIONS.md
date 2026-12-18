@@ -42,6 +42,7 @@ node sdk/run.mjs --lang en . screen
 
 | Versión | Fecha | Estado | Notas clave |
 | :--- | :--- | :--- | :--- |
+| `1.0.6` | 2026-12-17 | Corrección | Captura autenticada en WebView de `x-bb-ticket` y cookies cuando `/api/player/sources` devuelve `403` sin ticket inline (incluyendo cambio de servidor `srv|`); exclusión de `workers.dev/*.txt` del `match` primario para evitar cierre prematuro de `captureAll` sobre flujos cifrados `"~'8..."` |
 | `1.0.5` | 2026-12-17 | Corrección | Validación real `#EXTM3U`/`<MPD>` de flujos en `resolve()` (evita HTML/segmentos `.ts` en ExoPlayer) + consulta a `/api/player/sources` sin `bb-ticket` inline; filtro de géneros en Catálogo y Explorar con `genres=` y mapeo Cine/Serie; persistencia real de `page`/`hasMore` para «Cargar más» |
 | `1.0.4` | 2026-12-16 | Corrección | Listas de pantalla movidas a `kino.storage` JSON (`state` < 1 KB, sin bloqueo de pestañas tras «Cargar más»), corrección de `"[object Object]"` + `.remove()` en almacenamiento, soporte HLS `.txt` (`workers.dev`), petición base `/api/player/sources` y eliminación de cuelgue de 20 s en `resolve()` |
 | `1.0.3` | 2026-12-16 | Corrección | Firma real de `kino.browser.capture(url, options)` y lectura de `cap.media[0]` para evitar `invalid_request: the address must be http or https` en `resolve()` |

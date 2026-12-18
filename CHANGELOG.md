@@ -2,6 +2,13 @@
 
 All notable changes to the **BingeBang Kino** plugin are documented in this file.
 
+## [1.0.6] - 2026-12-17
+
+### Fixed
+- **Dynamic `X-BB-Ticket` Capture & `403` Recovery (`resolve()` / `srv|`)**: Added authenticated `kino.browser.capture(playUrl)` recovery when `/movie/play/...` or `/tv/play/...` returns HTTP `200` without an inline ticket and `/api/player/sources` replies `403`, harvesting the live `x-bb-ticket` request header and fresh cookies directly from WebView execution, caching the ticket per play URL for lazy server switches (`srv|`), and removing spurious `X-Requested-With: XMLHttpRequest` headers from player API requests.
+- **Prevent Early `captureAll` Settle on Encrypted `.txt` Payloads**: Moved `workers.dev/*.txt` and `master.txt` from `match` to `alsoMatch` inside `captureUrlWithHints()` (with `returnCookiesOnTimeout: true`) so Yildun's encrypted `"~'8..."` `.txt` payloads never trigger the 1-second settle abort before real `.m3u8`/`.mpd`/`.mp4` streams or player requests load.
+- **Download Config Ticket Guard**: Excluded `data-download-config` JSON payloads in `extractTicketFromHtml()` so download tickets are never misread as `X-BB-Ticket`.
+
 ## [1.0.5] - 2026-12-17
 
 ### Fixed

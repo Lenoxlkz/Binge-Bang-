@@ -10,12 +10,14 @@ import {
   STORAGE_SEARCH_TOKEN_KEY,
   STORAGE_SESSION_COOKIE_KEY,
   STORAGE_SESSION_UA_KEY,
+  STORAGE_PLAY_TICKET_KEY,
   STORAGE_VERIFIED_PAGE_KEY,
 } from "./constants.js";
 import { extractSearchTokenFromHtml } from "./mappers.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const VERIFIED_PAGE_TTL_MS = 5 * 60 * 1000;
+const PLAY_TICKET_TTL_MS = 10 * 60 * 1000;
 
 export function logInfo(tag, detail) {
   try {
@@ -279,18 +281,90 @@ export function saveVisualBrowserSession(vbRes, opts = {}) {
   };
 }
 
+export function mergeCapturedSession(cap) {
+  if (!cap || typeof cap !== "object") return false;
+  const cookiesObj = cap.cookies && typeof cap.cookies === "object" ? cap.cookies : {};
+  const cleanCookies = {};
+  for (const [k, v] of Object.entries(cookiesObj)) {
+    const name = String(k || "").trim();
+    const val = typeof v === "string" ? v.trim() : "";
+    if (name && val) cleanCookies[name] = val;
+  }
+  const hasCookies = Object.keys(cleanCookies).length > 0;
+  if (hasCookies) {
+    let existingStorage = "";
+    try {
+      existingStorage = String(kino.storage.get(STORAGE_SESSION_COOKIE_KEY) || "").trim();
+    } catch {
+      existingStorage = "";
+    }
+    const merged = mergeCookieHeaders(existingStorage, cleanCookies);
+    if (merged) {
+      try {
+        kino.storage.set(STORAGE_SESSION_COOKIE_KEY, merged, { ttlMs: SESSION_TTL_MS });
+      } catch {
+        // ignore storage write failure
+      }
+    }
+  }
+  const capUa = typeof cap.userAgent === "string" ? cap.userAgent.trim() : "";
+  if (capUa.length > 10 && (cleanCookies.cf_clearance || !getStoredSessionUserAgent())) {
+    try {
+      kino.storage.set(STORAGE_SESSION_UA_KEY, capUa, { ttlMs: SESSION_TTL_MS });
+    } catch {
+      // ignore UA storage failure
+    }
+  }
+  if (hasCookies) {
+    clearInternalCookieJar();
+  }
+  return hasCookies;
+}
+
+function normUrlPath(u) {
+  return String(u || "")
+    .replace(/^https?:\/\/[^/]+/i, "")
+    .split("?")[0]
+    .replace(/\/+$/, "");
+}
+
+export function saveVerifiedPlayTicket(targetUrl, ticket) {
+  const cleanTicket = typeof ticket === "string" ? ticket.trim() : "";
+  if (!cleanTicket || cleanTicket.length < 16) return false;
+  return storageSetJson(
+    STORAGE_PLAY_TICKET_KEY,
+    { url: String(targetUrl || ""), ticket: cleanTicket },
+    { ttlMs: PLAY_TICKET_TTL_MS }
+  );
+}
+
+export function getVerifiedPlayTicket(targetUrl) {
+  try {
+    const cached = storageGetJson(STORAGE_PLAY_TICKET_KEY);
+    if (!cached || typeof cached.ticket !== "string" || !cached.ticket) return "";
+    if (!targetUrl || !cached.url) return cached.ticket;
+    const cachedPath = normUrlPath(cached.url);
+    const targetPath = normUrlPath(targetUrl);
+    if (
+      cachedPath === targetPath ||
+      (targetPath && cachedPath.endsWith(targetPath)) ||
+      (cachedPath && targetPath.endsWith(cachedPath))
+    ) {
+      return cached.ticket;
+    }
+  } catch {
+    // ignore storage read error
+  }
+  return "";
+}
+
 export function getVerifiedPlayHtml(targetUrl) {
   try {
     const cached = storageGetJson(STORAGE_VERIFIED_PAGE_KEY);
     if (!cached || typeof cached.html !== "string" || !cached.html) return "";
     if (!targetUrl || !cached.url) return cached.html;
-    const normPath = (u) =>
-      String(u)
-        .replace(/^https?:\/\/[^/]+/i, "")
-        .split("?")[0]
-        .replace(/\/+$/, "");
-    const cachedPath = normPath(cached.url);
-    const targetPath = normPath(targetUrl);
+    const cachedPath = normUrlPath(cached.url);
+    const targetPath = normUrlPath(targetUrl);
     if (
       cachedPath === targetPath ||
       (targetPath && cachedPath.endsWith(targetPath)) ||
@@ -309,6 +383,7 @@ export function clearStoredSession() {
   storageRemove(STORAGE_SESSION_UA_KEY);
   storageRemove(STORAGE_SEARCH_TOKEN_KEY);
   storageRemove(STORAGE_VERIFIED_PAGE_KEY);
+  storageRemove(STORAGE_PLAY_TICKET_KEY);
   storageRemove(STORAGE_HOME_CACHE_KEY);
   storageRemove(STORAGE_CATALOG_CACHE_KEY);
   storageRemove(STORAGE_CALENDAR_CACHE_KEY);

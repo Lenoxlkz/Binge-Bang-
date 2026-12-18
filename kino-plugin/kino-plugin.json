@@ -1,7 +1,7 @@
 {
   "id": "bingebang-kino",
   "name": "BingeBang",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "apiVersion": 9,
   "entry": "plugin.js",
   "icon": "icon.png",

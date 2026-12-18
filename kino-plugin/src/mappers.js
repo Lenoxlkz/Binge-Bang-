@@ -265,18 +265,53 @@ export function isPlayResponseBlocked(res, html) {
 
 export function extractTicketFromHtml(html) {
   if (!html || typeof html !== "string") return "";
-  const patterns = [
+  const specificPatterns = [
     /<meta\b(?=[^>]*\bname=["'](?:x-)?bb-ticket["'])(?=[^>]*\bcontent=["']([^"']{8,1024})["'])[^>]*>/i,
     /<meta[^>]+name=["']bb-ticket["'][^>]+content=["']([^"']+)["']/i,
     /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']bb-ticket["']/i,
     /["'](?:x-bb-ticket|bb-ticket|bbTicket|playerTicket)["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /\b(?:bbTicket|playerTicket|ticket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
-    /data-(?:bb-)?ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /\b(?:bbTicket|playerTicket)\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-bb-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
   ];
-  for (const re of patterns) {
+  for (const re of specificPatterns) {
     const m = re.exec(html);
     if (m && m[1]) return m[1];
+  }
+  const withoutDownloadCfg = html.replace(/<script\b[^>]*data-download-config[^>]*>[\s\S]*?<\/script>/gi, "");
+  const genericPatterns = [
+    /["']ticket["']\s*:\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /\bticket\s*[:=]\s*["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+    /data-ticket=["']([A-Za-z0-9._~+/=-]{16,1024})["']/i,
+  ];
+  for (const re of genericPatterns) {
+    const m = re.exec(withoutDownloadCfg);
+    if (m && m[1]) return m[1];
+  }
+  return "";
+}
+
+export function extractTicketFromHeaders(headers) {
+  if (!headers || typeof headers !== "object") return "";
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k || "").trim().toLowerCase() === "x-bb-ticket" && typeof v === "string") {
+      const val = v.trim();
+      if (val.length >= 16 && val.length <= 1024) return val;
+    }
+  }
+  return "";
+}
+
+export function extractTicketFromCapturedRequests(requests) {
+  if (!Array.isArray(requests)) return "";
+  for (const req of requests) {
+    if (!req || typeof req.url !== "string" || !req.url.includes("/api/player/")) continue;
+    const t = extractTicketFromHeaders(req.headers);
+    if (t) return t;
+  }
+  for (const req of requests) {
+    if (!req) continue;
+    const t = extractTicketFromHeaders(req.headers);
+    if (t) return t;
   }
   return "";
 }

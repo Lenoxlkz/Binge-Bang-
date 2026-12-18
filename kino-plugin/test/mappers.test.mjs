@@ -8,6 +8,8 @@ import {
   extractIframeUrlFromText,
   extractPlayableUrlFromText,
   extractSearchTokenFromHtml,
+  extractTicketFromCapturedRequests,
+  extractTicketFromHeaders,
   extractTicketFromHtml,
   isPlayResponseBlocked,
   mapCalendarEpisodeToItem,
@@ -487,4 +489,121 @@ test("browse discover sends genres= (plural), maps movie->tv genre IDs, omits al
     assert.equal(tvRes.next, "2");
   });
 });
+
+test("extractTicketFromHtml ignores data-download-config tickets while extracting real player tickets and captured request headers", () => {
+  const htmlWithDownloadCfg = `
+    <script type="application/json" data-download-config>{"url":"/api/download/links","ticket":"dl_only_ticket_123456789012345"}</script>
+    <div>No bb-ticket here</div>
+  `;
+  assert.equal(extractTicketFromHtml(htmlWithDownloadCfg), "");
+
+  const htmlWithBoth = `${htmlWithDownloadCfg}<meta name="bb-ticket" content="real_player_ticket_9876543210">`;
+  assert.equal(extractTicketFromHtml(htmlWithBoth), "real_player_ticket_9876543210");
+
+  assert.equal(
+    extractTicketFromHeaders({ "X-BB-Ticket": "hdr_ticket_abcdef1234567890" }),
+    "hdr_ticket_abcdef1234567890"
+  );
+  assert.equal(
+    extractTicketFromCapturedRequests([
+      { url: "https://other.invalid/track", headers: { "x-bb-ticket": "wrong_ticket_123456789012345" } },
+      { url: "https://bingebang.sx/api/player/sources", headers: { "x-bb-ticket": "player_req_ticket_1234567890" } },
+    ]),
+    "player_req_ticket_1234567890"
+  );
+});
+
+test("resolve recovers when 200 play page hides dynamic x-bb-ticket and /api/player/sources returns 403, skips malformed .txt, and plays Sirius .m3u8", async () => {
+  const storageMap = new Map();
+  storageMap.set("bb_session_cookie_v1", "cf_clearance=cf_init_1");
+  let captureOptsSeen = null;
+  let sawXmlHttpHeader = false;
+
+  const mockKino = {
+    lang: "es-CO",
+    config: { get: (k) => (k === "includeSubtitles" ? false : k === "preferredServer" ? "auto" : "") },
+    storage: createRealStorage(storageMap),
+    error: (code, msg, extra) => Object.assign(new Error(msg), { code, ...extra }),
+    browser: {
+      captureAll: true,
+      capture: async (url, opts) => {
+        captureOptsSeen = { url, opts };
+        assert.equal(url, "https://bingebang.sx/movie/play/inception-2010-uyknsn");
+        assert.ok(!opts.match.includes("workers\\.dev"));
+        assert.ok(opts.alsoMatch.some((p) => p.includes("workers\\.dev")));
+        assert.equal(opts.returnCookiesOnTimeout, true);
+        return {
+          timedOut: false,
+          finalUrl: url,
+          userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/141.0.0.0 Mobile Safari/537.36",
+          cookies: { cf_clearance: "cf_refreshed_2", bb_session: "bb_sess_2" },
+          media: [{ url: "https://bad.uda7w02y.workers.dev/enc.txt" }],
+          requests: [
+            {
+              url: "https://bingebang.sx/api/player/sources",
+              method: "GET",
+              headers: { "x-bb-player": "1", "x-bb-ticket": "dyn_ticket_live_12345678901234" },
+            },
+          ],
+          subtitles: [],
+        };
+      },
+    },
+    fetch: async (url, opts = {}) => {
+      if (url.includes("/api/player/") && opts.headers?.["X-Requested-With"] === "XMLHttpRequest") {
+        sawXmlHttpHeader = true;
+      }
+      if (url.includes("/movie/play/")) {
+        return { ok: true, status: 200, headers: {}, text: () => "<html><title>Inception</title><body><div id='player'></div></body></html>" };
+      }
+      if (url.includes("/api/player/env")) {
+        return { ok: true, status: 200, headers: {}, text: () => '{"ok":true}' };
+      }
+      if (url.includes("/api/player/sources")) {
+        const hdrTicket = opts.headers?.["X-BB-Ticket"];
+        if (hdrTicket !== "dyn_ticket_live_12345678901234") {
+          return { ok: false, status: 403, headers: {}, text: () => '{"ok":false}', json: () => ({ ok: false }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          text: () => "{}",
+          json: () => ({
+            sources: [
+              { label: "Yildun 4K", src: "src_yildun" },
+              { label: "Sirius 4K", src: "src_sirius" },
+              { label: "Nashira 4K", src: "src_nashira" },
+            ],
+          }),
+        };
+      }
+      if (url.includes("/api/player/resolve")) {
+        if (url.includes("src_yildun")) {
+          return { ok: true, status: 200, headers: {}, text: () => '{"url":"https://bad.uda7w02y.workers.dev/enc.txt"}' };
+        }
+        return { ok: true, status: 200, headers: {}, text: () => '{"url":"https://difox453rub.com/stream2/index.m3u8"}' };
+      }
+      if (url === "https://bad.uda7w02y.workers.dev/enc.txt") {
+        return { ok: true, status: 200, headers: { "content-type": "text/plain" }, text: () => "~'8 YKә_r\u0001encrypted" };
+      }
+      if (url === "https://difox453rub.com/stream2/index.m3u8") {
+        return { ok: true, status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" }, text: () => "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n1080/index.m3u8" };
+      }
+      return { ok: false, status: 404, headers: {}, text: () => "" };
+    },
+  };
+
+  await withMockKino(mockKino, async () => {
+    const out = await resolve("m|12|inception-2010-uyknsn|27205|Inception|2010");
+    assert.ok(captureOptsSeen !== null);
+    assert.equal(sawXmlHttpHeader, false);
+    assert.equal(out.url, "https://difox453rub.com/stream2/index.m3u8");
+    assert.equal(out.label, "Sirius 4K");
+    assert.ok(storageMap.get("bb_session_cookie_v1").includes("cf_clearance=cf_refreshed_2"));
+    assert.ok(storageMap.get("bb_play_ticket_v1").includes("dyn_ticket_live_12345678901234"));
+    assert.ok(out.alternatives.some((a) => a.label === "Nashira 4K" && a.ref.startsWith("srv|")));
+  });
+});
+
 
